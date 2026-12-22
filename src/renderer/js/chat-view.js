@@ -350,11 +350,14 @@
 
     els.input.value = '';
     autoGrow();
-    pendingSnapshotForDisplay = pending.slice();
+    // Capture BEFORE clearing: clearPending() resets the shared display
+    // snapshot, and reading it afterwards sent an empty attachment list, so
+    // chips were missing from the optimistic user bubble until reload.
+    const snapshot = pending.slice();
     clearPending();
     pending = [];
 
-    await sendTurn(text, ids, pendingSnapshotForDisplay);
+    await sendTurn(text, ids, snapshot);
   }
 
   // Shows the user turn optimistically (main process persists it), primes the
@@ -425,9 +428,11 @@
       await sendTurn(res.text, res.attachmentIds || [], res.attachments || []);
     } catch (err) {
       window.PinglyUi.toast(err.message, 'error');
+      // resendMessage can fail after truncating the thread on disk, and the
+      // success path needs no reload here: sendTurn always ends in
+      // finalizeStream, which reloads from disk on every path.
+      await reloadCurrent();
     }
-    // The thread on disk changed either way (truncated) — sync the view.
-    await reloadCurrent();
   }
 
   let pendingSnapshotForDisplay = [];
