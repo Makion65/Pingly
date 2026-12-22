@@ -48,14 +48,16 @@ async function streamChat({ config, messages, signal, onDelta }) {
   // Strata / PolyStrata (Qwen4 engine): the top-level `enable_thinking` is
   // ignored there and a request without `reasoning_effort` falls back to the
   // engine default — Qwen4 thinks at "high" — so Off must ALSO send
-  // reasoning_effort:'off' plus chat_template_kwargs.enable_thinking:false,
-  // or the model keeps emitting reasoning with the toggle off.
+  // reasoning_effort:'none' plus chat_template_kwargs.enable_thinking:false,
+  // or the model keeps emitting reasoning with the toggle off. NOTE: the
+  // server validates reasoning_effort against {none, low, medium, high, max}
+  // and rejects 'off' with HTTP 400 (see debug.log 2026-12-20).
   if (config.thinkingMode === 'on' || config.thinkingMode === 'off') {
     const thinkingOn = config.thinkingMode === 'on';
     payload.thinking = thinkingOn;         // Ollama-style flag
     payload.enable_thinking = thinkingOn;  // vLLM / Qwen3-style flag
     if (!thinkingOn) {
-      payload.reasoning_effort = 'off';    // Strata / PolyStrata / Qwen4: kills the <think> template
+      payload.reasoning_effort = 'none';   // Strata / PolyStrata / Qwen4: kills the <think> template
       payload.chat_template_kwargs = { ...(payload.chat_template_kwargs || {}), enable_thinking: false };
     }
   }
