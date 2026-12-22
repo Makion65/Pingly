@@ -8,6 +8,7 @@
 const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { stripPathQuotes } = require('./config-store');
 
 class ProcessManager {
   constructor({ getConfig, setConfig, monitor }) {
@@ -33,7 +34,9 @@ class ProcessManager {
     // setups). Previously this read only cfg.launcherPath, so the button always
     // launched one fixed script no matter which model was selected.
     const profile = (cfg.modelProfiles || []).find((p) => p.id === cfg.activeProfileId);
-    const launcherPath = (profile && profile.launcherPath) || cfg.launcherPath;
+    // Defensive: legacy configs may still hold quoted paths (fs.existsSync
+    // treats the quotes literally and reports "Launcher not found").
+    const launcherPath = stripPathQuotes((profile && profile.launcherPath) || cfg.launcherPath || '');
     if (!launcherPath) {
       return { started: false, reason: 'no-launcher', message: 'Set the launcher .bat path in Settings first.' };
     }
@@ -98,9 +101,23 @@ class ProcessManager {
     // the system-tray app): switching then only applies its saved settings —
     // no server is stopped or started. A profile WITH a launcher must point
     // at an existing file.
-    const hasLauncher = Boolean(profile.launcherPath);
-    if (hasLauncher && !fs.existsSync(profile.launcherPath)) {
-      throw new Error(`Launcher not found: ${profile.launcherPath}`);
+    const launcherPath = stripPathQuotes(profile.launcherPath || '');
+    const hasLauncher = Boolean(launcherPath);
+    if (hasLauncher && !fs.existsSync(launcherPath)) {
+      throw new Error(`Launcher not found: ${launcherPath}`);
+    }
+
+    // Check server ownership BEFORE persisting anything: if a server is
+    // running that this app did not start, the switch must fail without
+    // touching the config — otherwise the app would point at the new
+    // profile while the old model is still serving requests (config and
+    // running server left out of sync).
+    const state = this.monitor.getState();
+    if (state.status !== 'offline' && !this.isManaged) {
+      throw new Error('PolyStrata is running, but this app did not start it — close it first, then switch.');
+    }
+    if (this.isManaged && cfg.activeProfileId === profileId && cfg.launcherPath === profile.launcherPath && state.status === 'ready') {
+      return { switched: false, message: `"${profile.name}" is already the active model.` };
     }
 
     // Build the config patch. Profiles saved since the settings-snapshot
@@ -134,14 +151,6 @@ class ProcessManager {
           message: `Settings applied. "${profile.name}" has no launcher script, so no server was started — start one yourself, or set a launcher for this profile in Settings.`
         }
       };
-    }
-
-    const state = this.monitor.getState();
-    if (state.status !== 'offline' && !this.isManaged) {
-      throw new Error('PolyStrata is running, but this app did not start it — close it first, then switch.');
-    }
-    if (this.isManaged && cfg.activeProfileId === profileId && cfg.launcherPath === profile.launcherPath && state.status === 'ready') {
-      return { switched: false, message: `"${profile.name}" is already the active model.` };
     }
 
     if (this.isManaged) {

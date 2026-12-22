@@ -31,12 +31,26 @@ function normalizeActive(cfg) {
   cfg.activeProfileId = cfg.modelProfiles.length === 1 ? cfg.modelProfiles[0].id : null;
 }
 
+// Users sometimes paste Windows paths wrapped in quotes ("C:\a\b.bat").
+// fs.existsSync() and spawn() treat those quote characters literally and
+// fail, so strip one layer of matching surrounding quotes everywhere a
+// launcher path enters (or is read back from) the config.
+function stripPathQuotes(v) {
+  if (typeof v !== 'string') return v;
+  let s = v.trim();
+  if (s.length >= 2) {
+    const first = s[0];
+    if ((first === '"' || first === "'") && s[s.length - 1] === first) s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
 function cleanProfile(p) {
   if (!p || typeof p !== 'object') throw new Error('Invalid model profile');
   const id = (typeof p.id === 'string' && p.id.length > 0 && p.id.length <= 64) ? p.id : crypto.randomUUID();
   const name = typeof p.name === 'string' ? p.name.trim() : '';
   if (!name || name.length > 80) throw new Error('Profile name must be 1–80 characters');
-  const launcherPath = typeof p.launcherPath === 'string' ? p.launcherPath.trim().slice(0, 1000) : '';
+  const launcherPath = typeof p.launcherPath === 'string' ? stripPathQuotes(p.launcherPath).slice(0, 1000) : '';
   const model = typeof p.model === 'string' ? p.model.trim().slice(0, 200) : '';
   const settings = cleanSettings(p.settings);
   return settings ? { id, name, launcherPath, model, settings } : { id, name, launcherPath, model };
@@ -57,7 +71,7 @@ function cleanSettings(snap) {
   for (const key of PROFILE_SETTINGS_KEYS) {
     const v = snap[key];
     if (v === undefined || v === null) continue;
-    if (typeof v === 'string') out[key] = v;
+    if (typeof v === 'string') out[key] = key === 'launcherPath' ? stripPathQuotes(v) : v;
     else if (typeof v === 'number' && Number.isFinite(v)) out[key] = v;
   }
   return Object.keys(out).length > 0 ? out : null;
@@ -77,6 +91,14 @@ function getConfig() {
     if (stored[key] !== undefined && stored[key] !== null) merged[key] = stored[key];
   }
   if (!Array.isArray(merged.modelProfiles)) merged.modelProfiles = [];
+  // Lazy repair of legacy data: strip wrapping quotes from stored launcher
+  // paths so existing configs heal on read (persisted on the next write).
+  merged.launcherPath = stripPathQuotes(merged.launcherPath);
+  for (const p of merged.modelProfiles) {
+    if (!p || typeof p !== 'object') continue;
+    if (typeof p.launcherPath === 'string') p.launcherPath = stripPathQuotes(p.launcherPath);
+    if (p.settings && typeof p.settings.launcherPath === 'string') p.settings.launcherPath = stripPathQuotes(p.settings.launcherPath);
+  }
   // Lazy migration: seed one profile from the legacy single launcherPath/model
   // so existing installs keep a profile without losing their settings.
   if (stored.modelProfiles === undefined && merged.launcherPath) {
@@ -141,7 +163,7 @@ function setConfig(patch) {
   }
   if (patch.launcherPath !== undefined) {
     if (typeof patch.launcherPath !== 'string' || patch.launcherPath.length > 1000) throw new Error('launcherPath invalid');
-    next.launcherPath = patch.launcherPath.trim();
+    next.launcherPath = stripPathQuotes(patch.launcherPath);
   }
   if (patch.autoStartServer !== undefined) {
     next.autoStartServer = Boolean(patch.autoStartServer);
@@ -218,4 +240,4 @@ function setConfig(patch) {
   return next;
 }
 
-module.exports = { DEFAULT_CONFIG, getConfig, setConfig };
+module.exports = { DEFAULT_CONFIG, getConfig, setConfig, stripPathQuotes };
