@@ -1,0 +1,14 @@
+{
+  "name": "pingly",
+  "productName": "Pingly",
+  "version": "0.1.0",
+  "description": "Local desktop chat client for a PolyStrata (OpenAI-compatible) server, with streaming, threads, attachments, and an optional model-server launcher.",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,164 @@
+'use strict';
+// Per-thread conversation persistence.
+//   data/index.json           -> lightweight list of {id,title,createdAt,updatedAt}
+//   data/threads/<id>.json    -> full thread: system-prompt snapshot + append-only messages
+// All writes are atomic. Message history is never rewritten or reformatted once
+// stored (prefix-cache safety per guidelines).
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { THREADS_DIR, INDEX_FILE } = require('./paths');
+const { readJson, writeJsonAtomic } = require('./atomic-json');
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertThreadId(id) {
+  if (typeof id !== 'string' || !UUID_RE.test(id)) throw new Error('Invalid thread id');
+  return id;
+}
+
+function threadFile(id) {
+  return path.join(THREADS_DIR, `${assertThreadId(id)}.json`);
+}
+
+function readIndex() {
+  const idx = readJson(INDEX_FILE, { version: 1, threads: [] });
+  if (!Array.isArray(idx.threads)) idx.threads = [];
+  return idx;
+}
+
+function writeIndex(idx) {
+  writeJsonAtomic(INDEX_FILE, idx);
+}
+
+function getThread(id) {
+  assertThreadId(id);
+  return readJson(threadFile(id), null);
+}
+
+function listThreads() {
+  const idx = readIndex();
+  return [...idx.threads].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+function deriveTitle(text) {
+  const firstLine = String(text || '').split('\n').map((s) => s.trim()).find(Boolean) || 'New conversation';
+  return firstLine.length > 60 ? `${firstLine.slice(0, 57)}...` : firstLine;
+}
+
+function createThread({ title, systemPrompt }) {
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  const thread = {
+    id,
+    title: typeof title === 'string' && title.trim() ? title.trim().slice(0, 120) : 'New conversation',
+    // System prompt is snapshotted at creation and kept byte-for-byte identical
+    // across every turn so PolyStrata's prefix cache stays warm.
+    systemPrompt: typeof systemPrompt === 'string' ? systemPrompt : '',
+    createdAt: now,
+    updatedAt: now,
+    messages: []
+  };
+  writeJsonAtomic(threadFile(id), thread);
+  const idx = readIndex();
+  idx.threads = idx.threads.filter((t) => t.id !== id);
+  idx.threads.push({ id, title: thread.title, createdAt: now, updatedAt: now });
+  writeIndex(idx);
+  return thread;
+}
+
+function persistThread(thread) {
+  writeJsonAtomic(threadFile(thread.id), thread);
+  const idx = readIndex();
+  idx.threads = idx.threads.filter((t) => t.id !== thread.id);
+  idx.threads.push({ id: thread.id, title: thread.title, createdAt: thread.createdAt, updatedAt: thread.updatedAt });
+  writeIndex(idx);
+}
+
+function renameThread(id, title) {
+  assertThreadId(id);
+  if (typeof title !== 'string' || !title.trim()) throw new Error('Title must be a non-empty string');
+  const thread = getThread(id);
+  if (!thread) throw new Error('Thread not found');
+  thread.title = title.trim().slice(0, 120);
+  thread.updatedAt = Date.now();
+  persistThread(thread);
+  return thread;
+}
+
+function deleteThread(id) {
+  assertThreadId(id);
+  const file = threadFile(id);
+  fs.rmSync(file, { force: true });
+  const idx = readIndex();
+  idx.threads = idx.threads.filter((t) => t.id !== id);
+  writeIndex(idx);
+}
+
+function appendMessage(id, message) {
+  const thread = getThread(id);
+  if (!thread) throw new Error('Thread not found');
+  thread.messages.push(message);
+  thread.updatedAt = Date.now();
+  // Auto-title from the first user message (rule-based, local; never a side API
+  // request that would evict parked conversation cache slots).
+  if (thread.messages.filter((m) => m.role === 'user').length === 1 && thread.title === 'New conversation') {
+    thread.title = deriveTitle(message.content || (message.attachments && message.attachments.length ? 'Attachment' : ''));
+  }
+  persistThread(thread);
+  return thread;
+}
+
+function updateMessage(id, messageId, patch) {
+  const thread = getThread(id);
+  if (!thread) throw new Error('Thread not found');
+  const msg = thread.messages.find((m) => m.id === messageId);
+  if (!msg) throw new Error('Message not found');
+  Object.assign(msg, patch);
+  thread.updatedAt = Date.now();
+  persistThread(thread);
+  return thread;
+}
+
+// Delete a message AND everything after it. History must stay a valid prefix
+// (append-only invariant); the derived title is intentionally left alone.
+function truncateAfterMessage(id, messageId) {
+  const thread = getThread(id);
+  if (!thread) throw new Error('Thread not found');
+  const idx = thread.messages.findIndex((m) => m.id === messageId);
+  if (idx === -1) throw new Error('Message not found');
+  thread.messages = thread.messages.slice(0, idx);
+  thread.updatedAt = Date.now();
+  persistThread(thread);
+  return idx;
+}
+
+function searchThreads(query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return listThreads().slice(0, 50).map((t) => ({ ...t, snippet: '' }));
+  const results = [];
+  for (const meta of listThreads()) {
+    if (meta.title && meta.title.toLowerCase().includes(q)) {
+      results.push({ ...meta, snippet: '' });
+      continue;
+    }
+    const thread = getThread(meta.id);
+    if (!thread) continue;
+    for (const m of thread.messages) {
+      const content = typeof m.content === 'string' ? m.content : '';
+      const at = content.toLowerCase().indexOf(q);
+      if (at >= 0) {
+        const start = Math.max(0, at - 30);
+        results.push({ ...meta, snippet: `${start > 0 ? '...' : ''}${content.slice(start, at + q.length + 60)}${at + q.length + 60 < content.length ? '...' : ''}` });
+        break;
+      }
+    }
+    if (results.length >= 50) break;
+  }
+  return results;
+}
+
+module.exports = {
+  assertThreadId, threadFile, getThread, listThreads, createThread,
+  renameThread, deleteThread, appendMessage, updateMessage, truncateAfterMessage, searchThreads, deriveTitle
+};

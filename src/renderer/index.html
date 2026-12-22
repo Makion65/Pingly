@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Pingly</title>
+  <link rel="stylesheet" href="styles/theme.css">
+  <link rel="stylesheet" href="styles/app.css">
+</head>
+<body>
+  <div id="app">
+    <!-- ======================= Sidebar (conversations) ======================= -->
+    <aside id="sidebar">
+      <div class="brand">
+        <div class="brand-logo">P</div>
+        <div class="brand-text">
+          <h1>Pingly</h1>
+          <button id="server-pill" class="server-pill st-offline" type="button" title="PolyStrata status">
+            <span class="dot"></span><span id="server-pill-text" class="label">Checking…</span>
+          </button>
+        </div>
+      </div>
+      <button id="btn-models" class="btn-models" type="button" title="Switch the active model profile">
+        <span class="models-glyph" aria-hidden="true">◈</span>
+        <span class="models-labels">
+          <span class="models-title">Models</span>
+          <span id="models-active-name" class="models-active">No profile</span>
+        </span>
+      </button>
+      <button id="btn-new-chat" class="btn-new" type="button">+ New conversation</button>
+      <div class="search-wrap">
+        <input id="thread-search" type="search" placeholder="Search conversations" autocomplete="off" spellcheck="false">
+      </div>
+      <nav id="thread-list" class="thread-list" aria-label="Conversations"></nav>
+      <div class="sidebar-footer">
+        <button id="btn-settings" class="btn-ghost" type="button">⚙ Settings</button>
+      </div>
+    </aside>
+
+    <!-- ======================= Main area ======================= -->
+    <main id="main">
+      <!-- -------- Chat view -------- -->
+      <section id="view-chat" class="view">
+        <header class="chat-header glass">
+          <div class="chat-title-wrap">
+            <h2 id="chat-title">No conversation</h2>
+            <span id="chat-subtitle" class="muted"></span>
+          </div>
+          <div class="chat-header-actions">
+            <button id="btn-rename" class="btn-icon" type="button" title="Rename conversation">✎</button>
+            <button id="btn-delete" class="btn-icon btn-icon-danger" type="button" title="Delete conversation">🗑</button>
+          </div>
+        </header>
+
+        <div id="messages" class="messages" tabindex="0"></div>
+
+        <div id="empty-state" class="empty-state">
+          <div class="empty-orb"></div>
+          <h3>Start a conversation</h3>
+          <p>Pick a conversation from the sidebar or create a new one.<br>Everything is stored locally on this machine.</p>
+        </div>
+
+        <div id="composer-area">
+          <div id="pending-tray" class="pending-tray hidden"></div>
+          <form id="composer" class="composer glass" autocomplete="off">
+            <button type="button" id="btn-attach" class="btn-attach" title="Attach images or text/code files">+</button>
+            <textarea id="input" rows="1"
+              placeholder="Message Pingly…  (Enter to send · Shift+Enter for a new line)"></textarea>
+            <button type="submit" id="btn-send" class="btn-send" title="Send">➤</button>
+            <button type="button" id="btn-stop" class="btn-stop hidden" title="Stop generating">■</button>
+          </form>
+          <div class="status-bar">
+            <span id="status-text" class="muted">Ready</span>
+            <span id="tok-rate" class="tok-rate"></span>
+            <div class="ctx-wrap" id="ctx-wrap">
+              <span class="ctx-label">Context</span>
+              <div class="ctx-track"><div id="ctx-fill" class="ctx-fill ok"></div></div>
+              <span id="ctx-numbers" class="ctx-numbers"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+      <!-- -------- Settings view (dedicated full view) -------- -->
+      <section id="view-settings" class="view hidden">
+        <header class="chat-header glass">
+          <div class="chat-title-wrap">
+            <button id="btn-back-chat" class="btn-icon" type="button" title="Back to chat">←</button>
+            <h2>Settings</h2>
+          </div>
+        </header>
+        <div class="settings-scroll">
+          <div class="settings-card glass">
+            <h3>Server &amp; Model</h3>
+            <div class="field">
+              <label for="set-base-url">Server base URL</label>
+              <div class="field-inline">
+                <input id="set-base-url" type="text" spellcheck="false" placeholder="http://127.0.0.1:8080/v1">
+                <button id="btn-connect" type="button" class="btn-secondary" title="Check the connection and load available models">Connect</button>
+              </div>
+              <span class="field-hint" id="connect-msg"></span>
+              <span class="field-error" id="err-base-url"></span>
+            </div>
+            <div class="field">
+              <label for="set-model">Model</label>
+              <input id="set-model" type="text" spellcheck="false" list="model-list"
+                     placeholder="Click to pick a model, or type a name">
+              <datalist id="model-list"></datalist>
+              <span class="field-hint">After a successful Connect, this dropdown lists the models the server reports.</span>
+              <span class="field-error" id="err-model"></span>
+            </div>
+            <div class="field">
+              <label for="set-api-key">API key</label>
+              <input id="set-api-key" type="password" spellcheck="false" placeholder="Leave empty to send the default local key">
+              <span class="field-hint">Sent as “Authorization: Bearer …” on every request — required if your PolyStrata build enforces an API key.</span>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="set-context-limit">Context window (tokens)</label>
+                <input id="set-context-limit" type="number" min="1024" step="1024">
+                <span class="field-error" id="err-context-limit"></span>
+              </div>
+              <div class="field">
+                <label for="set-temperature">Temperature</label>
+                <input id="set-temperature" type="number" min="0" max="2" step="0.05">
+                <span class="field-error" id="err-temperature"></span>
+              </div>
+            </div>
+            <div class="field">
+              <label for="set-rep-penalty">Repetition penalty: <span id="set-rep-penalty-value">1.00</span></label>
+              <input id="set-rep-penalty" type="range" min="1" max="2" step="0.01" value="1">
+              <span class="field-hint">1.00 = off. Higher values discourage the model from repeating itself — typical sweet spot for local models is 1.05–1.3.</span>
+              <span class="field-error" id="err-repetitionPenalty"></span>
+            </div>
+            <div class="field">
+              <label for="set-max-tokens">Max tokens per response: <span id="set-max-tokens-value">No limit</span></label>
+              <input id="set-max-tokens" type="range" min="0" max="131072" step="1024" value="0">
+              <span class="field-hint" id="set-max-tokens-hint"></span>
+              <span class="field-error" id="err-maxTokens"></span>
+            </div>
+          </div>
+
+          <div class="settings-card glass">
+            <h3>Prompt &amp; Generation</h3>
+            <div class="field">
+              <label for="set-system-prompt">Default system prompt</label>
+              <textarea id="set-system-prompt" rows="5" spellcheck="false"></textarea>
+              <span class="field-hint">This is the default system prompt: the background instructions every message you send is paired with, setting the model's persona, tone, and rules. Changes apply to NEW conversations only — existing threads keep their snapshotted prompt so the server's prefix cache stays warm.</span>
+              <span class="field-error" id="err-system-prompt"></span>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="set-thinking-mode">Thinking mode</label>
+                <select id="set-thinking-mode">
+                  <option value="default">Server default</option>
+                  <option value="on">Force on</option>
+                  <option value="off">Force off</option>
+                </select>
+                <span class="field-hint">Ask the model to reason before answering. Only thinking-capable models honour this — leave on “Server default” unless you need to override it.</span>
+              </div>
+              <div class="field">
+                <label for="set-thinking-effort">Thinking effort</label>
+                <select id="set-thinking-effort">
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                </select>
+                <span class="field-hint">How much reasoning the model puts into a turn. Higher effort thinks longer before answering.</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-card glass">
+            <h3>Launcher &amp; Storage</h3>
+            <div class="field">
+              <label for="set-profile-name">Model profile name</label>
+              <input id="set-profile-name" type="text" spellcheck="false" placeholder="e.g. Gemma 26B (fast)">
+              <span class="field-hint">Names this model + launcher combo for the sidebar Models button. Saving a name that doesn't exist yet creates a new profile; saving an existing name updates it.</span>
+              <span class="field-error" id="err-profile-name"></span>
+            </div>
+            <div class="field">
+              <label for="set-launcher-path">PolyStrata launcher script (.bat)</label>
+              <div class="field-inline">
+                <input id="set-launcher-path" type="text" spellcheck="false" placeholder="Path to run-gemma4-ud-q4_k_m.bat">
+                <button id="btn-browse-launcher" type="button" class="btn-secondary">Browse…</button>
+              </div>
+              <span class="field-hint">Never hardcoded — browse to the script inside your PolyStrata folder.</span>
+            </div>
+            <label class="check-row">
+              <input id="set-autostart" type="checkbox">
+              Auto-start the server on launch (only when it is not already running)
+            </label>
+            <div class="field">
+              <label for="set-retention">Attachment retention</label>
+              <select id="set-retention">
+                <option value="always">Always keep files</option>
+                <option value="7d">Delete files older than 7 days</option>
+                <option value="30d">Delete files older than 30 days</option>
+              </select>
+            </div>
+            <div class="field server-actions">
+              <button id="btn-server-start" type="button" class="btn-secondary">Start server</button>
+              <button id="btn-server-stop" type="button" class="btn-secondary">Stop managed server</button>
+              <span id="server-action-msg" class="muted"></span>
+            </div>
+          </div>
+
+          <div class="settings-footer">
+            <button id="btn-reset-settings" type="button" class="btn-secondary">Reset changes</button>
+            <button id="btn-save-settings" type="button" class="btn-primary">Save settings</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Window-wide drag & drop highlight -->
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <div class="drop-card glass">Drop files to attach</div>
+  </div>
+
+  <!-- Image lightbox -->
+  <div id="lightbox" class="lightbox hidden"><img id="lightbox-img" alt="Attachment preview"></div>
+
+  <!-- Toast notifications -->
+  <div id="toast" class="toast glass hidden"></div>
+
+  <script src="js/error-catcher.js"></script>
+  <script src="js/lib/ipc.js"></script>
+  <script src="js/lib/safe-markdown.js"></script>
+  <script src="js/thread-sidebar.js"></script>
+  <script src="js/chat-view.js"></script>
+  <script src="js/settings-view.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

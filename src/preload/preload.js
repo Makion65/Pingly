@@ -1,0 +1,92 @@
+'use strict';
+// Preload bridge: exposes ONLY a narrow, explicitly whitelisted API on
+// window.pingly. Runs sandboxed (no Node APIs); contextIsolation is on.
+const { contextBridge, ipcRenderer } = require('electron');
+
+const INVOKE_CHANNELS = new Set([
+  'config:get', 'config:set',
+  'threads:list', 'threads:get', 'threads:create', 'threads:rename', 'threads:delete', 'threads:search',
+  'messages:delete', 'messages:resend',
+  'attachments:save', 'attachments:getDataUrl', 'attachments:setInclude',
+  'dialog:pick', 'dialog:pickLauncher',
+  'chat:send', 'chat:cancel',
+  'server:status', 'server:start', 'server:stop', 'server:listModels',
+  'models:switch',
+  'app:openExternal'
+]);
+
+const EVENT_CHANNELS = {
+  onDelta: 'chat:delta',
+  onMetrics: 'chat:metrics',
+  onDone: 'chat:done',
+  onServerState: 'server:state'
+};
+
+function invoke(channel, payload) {
+  if (!INVOKE_CHANNELS.has(channel)) {
+    return Promise.resolve({ ok: false, error: `Blocked IPC channel: ${channel}` });
+  }
+  return ipcRenderer.invoke(channel, payload);
+}
+
+function subscribe(eventKey, callback) {
+  const channel = EVENT_CHANNELS[eventKey];
+  if (!channel || typeof callback !== 'function') {
+    throw new Error('Invalid subscription');
+  }
+  const listener = (_event, payload) => callback(payload);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+}
+
+contextBridge.exposeInMainWorld('pingly', {
+  config: {
+    get: () => invoke('config:get'),
+    set: (patch) => invoke('config:set', patch)
+  },
+  threads: {
+    list: () => invoke('threads:list'),
+    get: (id) => invoke('threads:get', { id }),
+    create: (title) => invoke('threads:create', { title }),
+    rename: (id, title) => invoke('threads:rename', { id, title }),
+    remove: (id) => invoke('threads:delete', { id }),
+    search: (query) => invoke('threads:search', { query })
+  },
+  messages: {
+    remove: (threadId, messageId) => invoke('messages:delete', { threadId, messageId }),
+    resend: (threadId, messageId) => invoke('messages:resend', { threadId, messageId })
+  },
+  attachments: {
+    // file: { name, mime, data: ArrayBuffer }
+    save: (threadId, file) => invoke('attachments:save', {
+      threadId, name: file.name, mime: file.mime, data: file.data
+    }),
+    getDataUrl: (threadId, relPath, mime) => invoke('attachments:getDataUrl', { threadId, relPath, mime }),
+    setInclude: (threadId, messageId, attachmentId, include) =>
+      invoke('attachments:setInclude', { threadId, messageId, attachmentId, include })
+  },
+  dialog: {
+    pick: (threadId) => invoke('dialog:pick', { threadId }),
+    pickLauncher: () => invoke('dialog:pickLauncher')
+  },
+  chat: {
+    send: (payload) => invoke('chat:send', payload),
+    cancel: (threadId) => invoke('chat:cancel', { threadId }),
+    onDelta: (cb) => subscribe('onDelta', cb),
+    onMetrics: (cb) => subscribe('onMetrics', cb),
+    onDone: (cb) => subscribe('onDone', cb)
+  },
+  server: {
+    status: () => invoke('server:status'),
+    start: () => invoke('server:start'),
+    stop: () => invoke('server:stop'),
+    listModels: (baseUrl, apiKey) => invoke('server:listModels', { baseUrl, apiKey }),
+    onState: (cb) => subscribe('onServerState', cb)
+  },
+  models: {
+    switchTo: (profileId) => invoke('models:switch', { profileId })
+  },
+  app: {
+    openExternal: (url) => invoke('app:openExternal', { url })
+  }
+});

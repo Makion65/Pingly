@@ -1,0 +1,221 @@
+'use strict';
+// User configuration persisted atomically to data/config.json.
+const crypto = require('node:crypto');
+const { CONFIG_FILE } = require('./paths');
+const { readJson, writeJsonAtomic } = require('./atomic-json');
+
+const DEFAULT_CONFIG = Object.freeze({
+  baseUrl: 'http://127.0.0.1:8080/v1',
+  model: 'gemma-4-26b-a4b-ud-q4_k_m',
+  apiKey: '',                 // optional — sent as "Authorization: Bearer <key>"
+  contextLimit: 65536,
+  temperature: 0.7,
+  repetitionPenalty: 1.0,     // llama.cpp-style repetition_penalty; 1.0 = off, higher discourages loops
+  maxTokens: 0,               // per-response cap in tokens; 0 = no limit (loop backstop)
+  thinkingMode: 'default',    // 'default' = send no reasoning params; 'on'/'off' = explicit toggle (see polystrata-client)
+  thinkingEffort: 'high',     // reasoning_effort level sent when thinkingMode = 'on' ('low'|'medium'|'high'; 'medium' goes on the wire as 'high' for Qwen4)
+  systemPrompt: 'You are a helpful, precise assistant.',
+  launcherPath: '',            // path to run-gemma4-ud-q4_k_m.bat (never hardcoded)
+  autoStartServer: false,
+  attachmentRetention: 'always', // 'always' | '7d' | '30d'
+  modelProfiles: [],           // [{ id, name, launcherPath, model, settings? }] — sidebar model switcher.
+                               // `settings` is an optional full snapshot (baseUrl/apiKey/generation
+                               // options) applied to the live config when the profile is switched to.
+  activeProfileId: null
+});
+
+// Keeps activeProfileId consistent with the profile list.
+function normalizeActive(cfg) {
+  if (cfg.activeProfileId && cfg.modelProfiles.some((p) => p.id === cfg.activeProfileId)) return;
+  // Auto-activate when there is exactly one profile; otherwise nothing is active.
+  cfg.activeProfileId = cfg.modelProfiles.length === 1 ? cfg.modelProfiles[0].id : null;
+}
+
+function cleanProfile(p) {
+  if (!p || typeof p !== 'object') throw new Error('Invalid model profile');
+  const id = (typeof p.id === 'string' && p.id.length > 0 && p.id.length <= 64) ? p.id : crypto.randomUUID();
+  const name = typeof p.name === 'string' ? p.name.trim() : '';
+  if (!name || name.length > 80) throw new Error('Profile name must be 1–80 characters');
+  const launcherPath = typeof p.launcherPath === 'string' ? p.launcherPath.trim().slice(0, 1000) : '';
+  const model = typeof p.model === 'string' ? p.model.trim().slice(0, 200) : '';
+  const settings = cleanSettings(p.settings);
+  return settings ? { id, name, launcherPath, model, settings } : { id, name, launcherPath, model };
+}
+
+// The full per-profile settings snapshot. Switching a profile applies these
+// keys to the live config, so each model can carry its own URL, API key and
+// generation options instead of every profile sharing one global set.
+const PROFILE_SETTINGS_KEYS = [
+  'baseUrl', 'apiKey', 'model', 'contextLimit', 'temperature',
+  'repetitionPenalty', 'maxTokens', 'systemPrompt', 'launcherPath',
+  'thinkingMode', 'thinkingEffort'
+];
+
+function cleanSettings(snap) {
+  if (!snap || typeof snap !== 'object') return null;
+  const out = {};
+  for (const key of PROFILE_SETTINGS_KEYS) {
+    const v = snap[key];
+    if (v === undefined || v === null) continue;
+    if (typeof v === 'string') out[key] = v;
+    else if (typeof v === 'number' && Number.isFinite(v)) out[key] = v;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+// Snapshot of the current config as it would be stored inside a profile.
+function settingsSnapshot(cfg) {
+  const out = {};
+  for (const key of PROFILE_SETTINGS_KEYS) out[key] = cfg[key];
+  return cleanSettings(out);
+}
+
+function getConfig() {
+  const stored = readJson(CONFIG_FILE, {});
+  const merged = { ...DEFAULT_CONFIG };
+  for (const key of Object.keys(DEFAULT_CONFIG)) {
+    if (stored[key] !== undefined && stored[key] !== null) merged[key] = stored[key];
+  }
+  if (!Array.isArray(merged.modelProfiles)) merged.modelProfiles = [];
+  // Lazy migration: seed one profile from the legacy single launcherPath/model
+  // so existing installs keep a profile without losing their settings.
+  if (stored.modelProfiles === undefined && merged.launcherPath) {
+    merged.modelProfiles = [{ id: crypto.randomUUID(), name: 'Default model', launcherPath: merged.launcherPath, model: merged.model }];
+  }
+  normalizeActive(merged);
+  return merged;
+}
+
+function isHttpUrl(value) {
+  try {
+    const u = new URL(value);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function setConfig(patch) {
+  const current = getConfig();
+  const next = { ...current };
+  if (patch === null || typeof patch !== 'object') throw new Error('Invalid config patch');
+
+  if (patch.baseUrl !== undefined) {
+    if (typeof patch.baseUrl !== 'string' || !isHttpUrl(patch.baseUrl)) throw new Error('baseUrl must be a valid http(s) URL');
+    next.baseUrl = patch.baseUrl.replace(/\/+$/, '');
+  }
+  if (patch.model !== undefined) {
+    if (typeof patch.model !== 'string' || patch.model.trim() === '' || patch.model.length > 200) throw new Error('model must be a non-empty string');
+    next.model = patch.model.trim();
+  }
+  if (patch.apiKey !== undefined) {
+    next.apiKey = typeof patch.apiKey === 'string' ? patch.apiKey.trim().slice(0, 500) : '';
+  }
+  if (patch.contextLimit !== undefined) {
+    if (!Number.isInteger(patch.contextLimit) || patch.contextLimit < 1024 || patch.contextLimit > 4194304) throw new Error('contextLimit must be a positive integer');
+    next.contextLimit = patch.contextLimit;
+  }
+  if (patch.temperature !== undefined) {
+    if (typeof patch.temperature !== 'number' || !Number.isFinite(patch.temperature) || patch.temperature < 0 || patch.temperature > 2) throw new Error('temperature must be between 0 and 2');
+    next.temperature = patch.temperature;
+  }
+  if (patch.repetitionPenalty !== undefined) {
+    if (typeof patch.repetitionPenalty !== 'number' || !Number.isFinite(patch.repetitionPenalty) || patch.repetitionPenalty < 1 || patch.repetitionPenalty > 2) throw new Error('repetitionPenalty must be between 1 and 2');
+    next.repetitionPenalty = patch.repetitionPenalty;
+  }
+  if (patch.maxTokens !== undefined) {
+    if (!Number.isInteger(patch.maxTokens) || patch.maxTokens < 0 || patch.maxTokens > 131072) throw new Error('maxTokens must be a whole number between 0 and 131072');
+    next.maxTokens = patch.maxTokens;
+  }
+  if (patch.thinkingMode !== undefined) {
+    if (!['default', 'on', 'off'].includes(patch.thinkingMode)) throw new Error('thinkingMode must be default, on, or off');
+    next.thinkingMode = patch.thinkingMode;
+  }
+  if (patch.thinkingEffort !== undefined) {
+    if (!['low', 'medium', 'high'].includes(patch.thinkingEffort)) throw new Error('thinkingEffort must be low, medium, or high');
+    next.thinkingEffort = patch.thinkingEffort;
+  }
+  if (patch.systemPrompt !== undefined) {
+    if (typeof patch.systemPrompt !== 'string' || patch.systemPrompt.length > 20000) throw new Error('systemPrompt too long (max 20000 chars)');
+    next.systemPrompt = patch.systemPrompt;
+  }
+  if (patch.launcherPath !== undefined) {
+    if (typeof patch.launcherPath !== 'string' || patch.launcherPath.length > 1000) throw new Error('launcherPath invalid');
+    next.launcherPath = patch.launcherPath.trim();
+  }
+  if (patch.autoStartServer !== undefined) {
+    next.autoStartServer = Boolean(patch.autoStartServer);
+  }
+  if (patch.attachmentRetention !== undefined) {
+    if (!['always', '7d', '30d'].includes(patch.attachmentRetention)) throw new Error('attachmentRetention must be always, 7d, or 30d');
+    next.attachmentRetention = patch.attachmentRetention;
+  }
+  // Model profiles (sidebar switcher). Direct array replacement is validated
+  // entry-by-entry; `profileName` is the Settings-form sugar that creates or
+  // renames the profile the user is currently editing.
+  if (patch.modelProfiles !== undefined) {
+    if (!Array.isArray(patch.modelProfiles) || patch.modelProfiles.length > 10) {
+      throw new Error('modelProfiles must be an array of at most 10 profiles');
+    }
+    const seen = new Set();
+    const cleaned = patch.modelProfiles.map(cleanProfile);
+    for (const p of cleaned) {
+      if (seen.has(p.id)) throw new Error('Duplicate model profile id');
+      seen.add(p.id);
+    }
+    next.modelProfiles = cleaned;
+    normalizeActive(next);
+  }
+  // Active profile id (sidebar model switcher). process-manager.switchTo()
+  // persists this alongside the profile's settings snapshot — without this
+  // branch the patch value was silently dropped, so the sidebar label and
+  // the Settings form kept showing the previous profile after a switch.
+  if (patch.activeProfileId !== undefined) {
+    if (patch.activeProfileId === null) {
+      next.activeProfileId = null;
+    } else if (typeof patch.activeProfileId === 'string' && next.modelProfiles.some((p) => p.id === patch.activeProfileId)) {
+      next.activeProfileId = patch.activeProfileId;
+    } else {
+      throw new Error('activeProfileId does not match any model profile');
+    }
+  }
+  if (patch.profileName !== undefined) {
+    const name = typeof patch.profileName === 'string' ? patch.profileName.trim() : '';
+    if (name.length > 80) throw new Error('Profile name must be 1–80 characters');
+    if (name) {
+      let prof = next.modelProfiles.find((p) => p.name.toLowerCase() === name.toLowerCase());
+      if (!prof && next.activeProfileId) {
+        const active = next.modelProfiles.find((p) => p.id === next.activeProfileId);
+        // Same launcher => treat as a rename of the active profile, so e.g.
+        // the migrated "Default model" doesn't linger as a duplicate.
+        if (active && active.launcherPath === next.launcherPath) prof = active;
+      }
+      if (!prof) {
+        if (next.modelProfiles.length >= 10) throw new Error('At most 10 model profiles');
+        prof = { id: crypto.randomUUID(), name, launcherPath: next.launcherPath, model: next.model };
+        next.modelProfiles = [...next.modelProfiles, prof];
+      }
+      prof.name = name;
+      prof.launcherPath = next.launcherPath;
+      prof.model = next.model;
+      // Store the whole form as the profile's settings snapshot, so switching
+      // to this profile later restores URL, key and generation options too.
+      const snap = settingsSnapshot(next);
+      if (snap) prof.settings = snap;
+      next.activeProfileId = prof.id;
+    } else if (next.activeProfileId) {
+      // Empty name: keep the active profile, just sync it with the form values.
+      const prof = next.modelProfiles.find((p) => p.id === next.activeProfileId);
+      if (prof) {
+        prof.launcherPath = next.launcherPath;
+        prof.model = next.model;
+        const snap = settingsSnapshot(next);
+        if (snap) prof.settings = snap;
+      }
+    }
+  }
+  writeJsonAtomic(CONFIG_FILE, next);
+  return next;
+}
+
+module.exports = { DEFAULT_CONFIG, getConfig, setConfig };
