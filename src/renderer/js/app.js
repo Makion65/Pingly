@@ -235,6 +235,28 @@
     error:    { cls: 'st-offline', label: 'Server error' }
   };
 
+  // Elapsed-seconds ticker for the loading pill (guidelines: loading states
+  // show how long it has been taking). Cleared on any state change.
+  let pillLoadingTimer = null;
+  let pillLoadingStart = 0;
+
+  function stopPillLoadingTimer() {
+    if (pillLoadingTimer) { clearInterval(pillLoadingTimer); pillLoadingTimer = null; }
+  }
+
+  function startPillLoadingTimer(startedAt, label) {
+    stopPillLoadingTimer();
+    pillLoadingStart = Number.isFinite(startedAt) ? startedAt : Date.now();
+    const text = $('server-pill-text');
+    if (!text) return;
+    const tick = () => {
+      const secs = Math.max(0, Math.round((Date.now() - pillLoadingStart) / 1000));
+      text.textContent = `${label} ${secs}s`;
+    };
+    tick();
+    pillLoadingTimer = setInterval(tick, 1000);
+  }
+
   function renderServerStatus(status) {
     const pill = $('server-pill');
     const text = $('server-pill-text'); // id is set in index.html
@@ -243,11 +265,27 @@
     const raw = typeof status === 'string'
       ? status
       : (status && (status.state || status.status)) || 'offline';
+    const note = (status && typeof status === 'object') ? (status.note || '') : '';
     const info = PILL_STATES[raw] || { cls: 'st-offline', label: `Server: ${raw}` };
     pill.classList.remove('st-ready', 'st-loading', 'st-offline', 'st-error');
     pill.classList.add(info.cls);
-    if (text) text.textContent = info.label;
-    if (pill && status && status.message) pill.title = String(status.message);
+    if (raw === 'loading' || raw === 'starting') {
+      stopPillLoadingTimer();
+      if (note === 'auth') {
+        // The server is up but rejects the API key — say so instead of
+        // polling "Connecting…" forever with no explanation.
+        if (text) text.textContent = 'Server up — API key rejected';
+        pill.title = 'The server is running but rejected the configured API key. Fix it in Settings → API key.';
+      } else {
+        if (text) text.textContent = info.label;
+        startPillLoadingTimer(status && status.changedAt, raw === 'starting' ? 'Starting server…' : 'Model loading…');
+        pill.title = '';
+      }
+    } else {
+      stopPillLoadingTimer();
+      if (text) text.textContent = info.label;
+      pill.title = (status && status.message) ? String(status.message) : '';
+    }
     // Safety net: whenever the server becomes ready, re-sync the sidebar
     // profile label from the persisted config — covers a switch whose modal
     // was closed before the weights finished loading.

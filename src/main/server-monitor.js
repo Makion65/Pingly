@@ -11,7 +11,7 @@ class ServerMonitor {
   constructor(getConfig) {
     this.getConfig = getConfig;
     this.onChange = null; // (state) => void
-    this.state = { status: 'offline', changedAt: Date.now() };
+    this.state = { status: 'offline', note: '', changedAt: Date.now() };
     this.timer = null;
     this.probing = false;
   }
@@ -53,6 +53,7 @@ class ServerMonitor {
         await fetch(origin, { method: 'GET', signal: ctrl.signal });
         // Port is open — check whether the model is actually served yet.
         let ready = false;
+        let note = '';
         try {
           const m = await fetch(`${cfg.baseUrl.replace(/\/+$/, '')}/models`, {
             headers: { Authorization: `Bearer ${cfg.apiKey && cfg.apiKey.trim() ? cfg.apiKey.trim() : 'local'}` },
@@ -61,11 +62,15 @@ class ServerMonitor {
           if (m.ok) {
             const j = await m.json();
             ready = Array.isArray(j.data) && j.data.length > 0;
+          } else if (m.status === 401 || m.status === 403) {
+            // Server is up but rejects the key: surface that instead of
+            // polling "Connecting…" forever with no explanation.
+            note = 'auth';
           }
         } catch {
           ready = false;
         }
-        this.setState(ready ? 'ready' : 'loading');
+        this.setState(ready ? 'ready' : 'loading', ready ? '' : note);
       } catch {
         this.setState('offline');
       } finally {
@@ -76,10 +81,10 @@ class ServerMonitor {
     }
   }
 
-  setState(status) {
-    if (this.state.status === status) return;
-    dlog('monitor', `state ${this.state.status} -> ${status}`);
-    this.state = { status, changedAt: Date.now() };
+  setState(status, note = '') {
+    if (this.state.status === status && (this.state.note || '') === note) return;
+    dlog('monitor', `state ${this.state.status}${this.state.note ? `:${this.state.note}` : ''} -> ${status}${note ? `:${note}` : ''}`);
+    this.state = { status, note, changedAt: Date.now() };
     if (this.onChange) this.onChange(this.getState());
   }
 }
