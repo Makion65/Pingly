@@ -27,4 +27,18 @@ dlog.reset = function reset() {
   try { fs.writeFileSync(LOG_FILE, `# debug.log fresh run started ${new Date().toISOString()}\n`); } catch (_) {}
 };
 
+// Rotation: the log grew without bound. Once it passes ~2 MB, move it to
+// debug.old.log (keeping one backup of the previous run) and start fresh.
+// Runs once at require time, before main.js writes its RUN START line.
+dlog.rotate = function rotate(maxBytes = 2 * 1024 * 1024) {
+  try {
+    const st = fs.statSync(LOG_FILE);
+    if (st.size <= maxBytes) return;
+    const oldFile = path.join(path.dirname(LOG_FILE), 'debug.old.log');
+    try { fs.rmSync(oldFile, { force: true }); } catch (_) { /* ignore */ }
+    fs.renameSync(LOG_FILE, oldFile);
+  } catch (_) { /* no log file yet, or locked — never break the app */ }
+};
+dlog.rotate();
+
 module.exports = dlog;
