@@ -63,22 +63,29 @@ function buildOutgoingMessages(thread) {
     let text = baseText;
     const imageParts = [];
     for (const att of atts) {
+      if (att.kind === 'image') {
+        if (!att.includeInContext) continue; // user toggled older images off
+        // Cached encode: re-reading and re-base64-ing every included image
+        // on every turn blocked the main process on image-heavy threads.
+        const url = attachmentStore.attachmentDataUrlCached(thread.id, att);
+        if (!url) {
+          text += `\n\n[Attachment unavailable: ${att.name}]`;
+        } else {
+          imageParts.push({ type: 'image_url', image_url: { url } });
+        }
+        continue;
+      }
       const buf = attachmentStore.readAttachment(thread.id, att.relPath);
       if (!buf) {
         text += `\n\n[Attachment unavailable: ${att.name}]`;
         continue;
       }
-      if (att.kind === 'image') {
-        if (!att.includeInContext) continue; // user toggled older images off
-        imageParts.push({ type: 'image_url', image_url: { url: attachmentStore.attachmentDataUrl(att.mime, buf) } });
-      } else {
-        let content = buf.toString('utf8');
-        if (content.length > MAX_INLINE_TEXT_CHARS) {
-          content = `${content.slice(0, MAX_INLINE_TEXT_CHARS)}\n...[truncated]`;
-        }
-        const lang = path.extname(att.name).slice(1).toLowerCase();
-        text += `\n\n[Attached file: ${att.name}]\n\`\`\`${lang}\n${content}\n\`\`\``;
+      let content = buf.toString('utf8');
+      if (content.length > MAX_INLINE_TEXT_CHARS) {
+        content = `${content.slice(0, MAX_INLINE_TEXT_CHARS)}\n...[truncated]`;
       }
+      const lang = path.extname(att.name).slice(1).toLowerCase();
+      text += `\n\n[Attached file: ${att.name}]\n\`\`\`${lang}\n${content}\n\`\`\``;
     }
     if (imageParts.length > 0) {
       messages.push({ role: 'user', content: [{ type: 'text', text }, ...imageParts] });
@@ -117,6 +124,7 @@ function registerIpc({ monitor, processManager, getConfig }) {
   handle('threads:rename', (e, p) => threadStore.renameThread(p && p.id, p && p.title));
   handle('threads:delete', (e, p) => {
     const id = threadStore.assertThreadId(p && p.id);
+    attachmentStore.clearPendingForThread(id);
     attachmentStore.deleteThreadAttachments(id);
     threadStore.deleteThread(id);
     return true;
@@ -130,7 +138,23 @@ function registerIpc({ monitor, processManager, getConfig }) {
   handle('messages:delete', (e, p) => {
     const threadId = threadStore.assertThreadId(p && p.threadId);
     if (activeStreams.has(threadId)) throw new Error('A reply is still generating — stop it first');
+    // Collect the attachments of everything being truncated BEFORE removing
+    // it, then unlink the files: thread deletes clean up, per-message
+    // deletes used to leave their files on disk forever.
+    const thread = threadStore.getThread(threadId);
+    const idx = thread ? thread.messages.findIndex((m) => m.id === (p && p.messageId)) : -1;
+    const doomed = [];
+    if (idx !== -1) {
+      for (const m of thread.messages.slice(idx)) {
+        for (const att of Array.isArray(m.attachments) ? m.attachments : []) {
+          if (att && typeof att.relPath === 'string') doomed.push(att.relPath);
+        }
+      }
+    }
     threadStore.truncateAfterMessage(threadId, p && p.messageId);
+    for (const relPath of doomed) {
+      try { fs.rmSync(attachmentStore.resolveAttachmentPath(threadId, relPath), { force: true }); } catch { /* already gone */ }
+    }
     return true;
   });
 
@@ -264,10 +288,9 @@ function registerIpc({ monitor, processManager, getConfig }) {
       attachments: metas,
       createdAt: Date.now()
     };
-    threadStore.appendMessage(threadId, userMsg);
+    const stored = threadStore.appendMessage(threadId, userMsg); // returns the updated thread
 
     const config = getConfig();
-    const stored = threadStore.getThread(threadId); // re-read after append
     const messages = buildOutgoingMessages(stored);
     const promptChars = estimatePromptChars(messages);
     const imageCount = messages.reduce((n, m) =>

@@ -45,9 +45,21 @@ function takePending(threadId, ids) {
   if (!m) return out;
   for (const id of ids) {
     const meta = m.get(id);
-    if (meta) out.push(meta);
+    if (!meta) continue;
+    out.push(meta);
+    // Sent attachments leave the tray: keeping them in the map forever grew
+    // the registry for the whole session and made the "no longer available"
+    // guard in chat:send unreachable.
+    m.delete(id);
   }
+  if (m.size === 0) pending.delete(threadId);
   return out;
+}
+
+// Drop a thread's whole pending registry (used when the thread is deleted,
+// so no metas outlive their files).
+function clearPendingForThread(threadId) {
+  pending.delete(threadId);
 }
 
 function saveAttachment(threadId, { name, mime, data }) {
@@ -93,8 +105,56 @@ function attachmentDataUrl(mime, buf) {
   return `data:${mime};base64,${buf.toString('base64')}`;
 }
 
+// Small bounded cache for image data URLs. buildOutgoingMessages re-read and
+// re-base64-encodes every included image on every turn, which blocked the
+// main process on image-heavy threads. Keyed by thread + relPath and
+// validated against the file size (pruning or a re-save can't serve stale
+// bytes); evicted oldest-first once total encoded size exceeds the cap.
+const DATA_URL_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const dataUrlCache = new Map(); // key -> { size, url }
+let dataUrlCacheBytes = 0;
+
+function dataUrlCacheRemove(key) {
+  const entry = dataUrlCache.get(key);
+  if (entry) {
+    dataUrlCacheBytes += entry.url.length;
+    dataUrlCache.delete(key);
+  }
+}
+
+function attachmentDataUrlCached(threadId, att) {
+  const key = `${threadId}\u0000${att.relPath}`;
+  let full;
+  try { full = resolveAttachmentPath(threadId, att.relPath); }
+  catch { return null; }
+  let st;
+  try { st = fs.statSync(full); }
+  catch { dataUrlCacheRemove(key); return null; } // pruned by retention or missing
+  const hit = dataUrlCache.get(key);
+  if (hit && hit.size === st.size) {
+    dataUrlCache.delete(key); // LRU refresh
+    dataUrlCache.set(key, hit);
+    return hit.url;
+  }
+  const buf = fs.readFileSync(full);
+  const url = attachmentDataUrl(att.mime || 'application/octet-stream', buf);
+  dataUrlCacheRemove(key); // replace any stale-size entry for this key
+  dataUrlCache.set(key, { size: st.size, url });
+  dataUrlCacheBytes += url.length;
+  while (dataUrlCacheBytes > DATA_URL_CACHE_MAX_BYTES && dataUrlCache.size > 1) {
+    const oldest = dataUrlCache.keys().next();
+    if (oldest.done) break;
+    dataUrlCacheRemove(oldest.value);
+  }
+  return url;
+}
+
 function deleteThreadAttachments(threadId) {
   fs.rmSync(threadAttachmentsDir(threadId), { recursive: true, force: true });
+  const prefix = `${threadId}\u0000`;
+  for (const key of [...dataUrlCache.keys()]) {
+    if (key.startsWith(prefix)) dataUrlCacheRemove(key);
+  }
 }
 
 // Retention policy: remove attachment FILES older than the cutoff (metadata in
@@ -123,6 +183,6 @@ function pruneAttachments(days) {
 
 module.exports = {
   IMAGE_MIMES, MAX_TEXT_BYTES,
-  saveAttachment, readAttachment, attachmentDataUrl, resolveAttachmentPath,
-  deleteThreadAttachments, pruneAttachments, registerPending, takePending
+  saveAttachment, readAttachment, attachmentDataUrl, attachmentDataUrlCached, resolveAttachmentPath,
+  deleteThreadAttachments, pruneAttachments, registerPending, takePending, clearPendingForThread
 };
