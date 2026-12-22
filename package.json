@@ -5,7 +5,11 @@
   "description": "Local desktop chat client for a PolyStrata (OpenAI-compatible) server, with streaming, threads, attachments, and an optional model-server launcher.",
   "main": "src/main/main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "smoke": "electron . --smoke"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0"
   },
   "engines": {
     "node": ">=20"
