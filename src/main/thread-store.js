@@ -114,6 +114,20 @@ function setAutoTitle(id, title) {
   return thread;
 }
 
+// Apply an in-place upgrade to a thread's snapshot fields (additive tool
+// catalog upgrades, see ipc.js threads:upgradeTools). Messages are never
+// touched, and `updatedAt` is deliberately left alone so an upgrade never
+// reshuffles the sidebar's sort order (same reasoning as setAutoTitle).
+function applyThreadUpgrade(id, patch) {
+  assertThreadId(id);
+  const thread = getThread(id);
+  if (!thread) throw new Error('Thread not found');
+  if (patch && typeof patch.systemPrompt === 'string') thread.systemPrompt = patch.systemPrompt;
+  if (patch && patch.toolCatalog) thread.toolCatalog = patch.toolCatalog;
+  persistThread(thread);
+  return thread;
+}
+
 function deleteThread(id) {
   assertThreadId(id);
   const file = threadFile(id);
@@ -188,5 +202,5 @@ function searchThreads(query) {
 
 module.exports = {
   assertThreadId, threadFile, getThread, listThreads, createThread,
-  renameThread, setAutoTitle, deleteThread, appendMessage, updateMessage, truncateAfterMessage, searchThreads, deriveTitle
+  renameThread, setAutoTitle, applyThreadUpgrade, deleteThread, appendMessage, updateMessage, truncateAfterMessage, searchThreads, deriveTitle
 };

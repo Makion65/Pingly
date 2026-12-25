@@ -217,13 +217,39 @@
     }
   }
 
-  // The rename/delete affordances already exist in index.html
-  // (#btn-rename / #btn-delete inside .chat-header-actions) — just wire them.
+  // Additively applies tools that became available after this conversation was
+  // created (a new MCP server, the built-in preview tool). Old messages keep
+  // working untouched; the new tools kick in from the next message. One-time
+  // cost: this conversation's prompt prefix changes, so its next message is
+  // re-processed once (prefix-cache miss) — usually free for older threads.
+  async function upgradeCurrentThreadTools() {
+    if (!currentThreadId) {
+      window.PinglyUi.toast('No conversation selected');
+      return;
+    }
+    try {
+      const res = await window.PinglyIpc.upgradeThreadTools(currentThreadId);
+      const added = res && Array.isArray(res.added) ? res.added : [];
+      if (added.length) {
+        window.PinglyUi.toast(`Added ${added.length} tool${added.length === 1 ? '' : 's'} — they work from your next message`);
+      } else {
+        window.PinglyUi.toast('This conversation already has every available tool');
+      }
+    } catch (err) {
+      window.PinglyUi.toast(err.message, 'error');
+    }
+  }
+
+  // The rename/delete/upgrade affordances already exist in index.html
+  // (#btn-rename / #btn-delete / #btn-upgrade-tools inside
+  // .chat-header-actions) — just wire them.
   function initThreadActions() {
     const btnRename = $('btn-rename');
     if (btnRename) btnRename.addEventListener('click', renameCurrentThread);
     const btnDelete = $('btn-delete');
     if (btnDelete) btnDelete.addEventListener('click', deleteCurrentThread);
+    const btnUpgrade = $('btn-upgrade-tools');
+    if (btnUpgrade) btnUpgrade.addEventListener('click', upgradeCurrentThreadTools);
   }
 
   // Live title updates from the main-process AI auto-namer

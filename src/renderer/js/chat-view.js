@@ -754,10 +754,12 @@
       '</body></html>';
   }
 
-  function openPreview(lang, code) {
+  function openPreview(lang, code, title) {
     preview.lang = String(lang || '').toLowerCase();
     preview.code = String(code == null ? '' : code);
-    els.previewTitle.textContent = preview.lang ? `Preview · ${preview.lang}` : 'Preview';
+    els.previewTitle.textContent = title
+      ? String(title)
+      : (preview.lang ? `Preview · ${preview.lang}` : 'Preview');
     els.previewBody.textContent = '';
     const isMd = preview.lang === 'md' || preview.lang === 'markdown';
     if (isMd) {
@@ -966,6 +968,12 @@
         box.appendChild(row);
       }
       scrollToBottom(false);
+    });
+    // The assistant can open a file in this pane itself, via the built-in
+    // pingly.preview_file tool: main reads the file and pushes it here.
+    window.PinglyIpc.onPreviewFile((p) => {
+      if (!p || !currentThread || p.threadId !== currentThread.id) return;
+      openPreview(p.lang, p.code, p.title);
     });
   }
 

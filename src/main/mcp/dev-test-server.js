@@ -78,6 +78,8 @@ async function runTest() {
   const { McpManager } = require('./mcp-manager');
   const { executeTool } = require('./tool-executor');
   const { parseToolCallBlocks } = require('./tool-call-parser');
+  const { detectCalls } = require('./tool-loop');
+  const builtin = require('./builtin-tools');
 
   console.log('== Pingly MCP headless test ==');
 
@@ -141,6 +143,28 @@ async function runTest() {
   // 4) listStatus shape for the UI.
   const status = manager.listStatus();
   check('listStatus reports ready + 4 tools', status.length === 1 && status[0].status === 'ready' && status[0].toolCount === 4);
+
+  // 4b) Built-in tools (pingly.preview_file) — predicates, schemas, file read.
+  check('builtin key predicate', builtin.isBuiltinKey('pingly__preview_file') && !builtin.isBuiltinKey('fixture__echo'));
+  check('builtin call predicate', builtin.isBuiltinCall('pingly', 'preview_file') && !builtin.isBuiltinCall('filesystem', 'read_file'));
+  const bSchemas = builtin.builtinToolSchemas(['fixture__echo', 'pingly__preview_file']);
+  check('builtin schema shape', bSchemas.length === 1 && bSchemas[0].function.name === 'pingly__preview_file' &&
+    Array.isArray(bSchemas[0].function.parameters.required));
+  check('builtin schemas respect frozen keys', builtin.builtinToolSchemas(['fixture__echo']).length === 0);
+  check('builtin catalog text lists the tool', builtin.builtinCatalogText().includes('preview_file(path: string)'));
+  check('lang mapping', builtin.langForPath('a\\b.MD') === 'md' && builtin.langForPath('a\\b.html') === 'html' && builtin.langForPath('a\\b.bin') === 'txt');
+  const selfRead = builtin.readPreviewFile(__filename);
+  check('readPreviewFile reads a text file', selfRead.ok && selfRead.lang === 'js' && selfRead.title === 'dev-test-server.js' && selfRead.code.length > 0);
+  check('readPreviewFile rejects relative path', !builtin.readPreviewFile('relative/path.md').ok);
+  check('readPreviewFile rejects missing file', !builtin.readPreviewFile(`${__dirname}\\no-such-file-42.md`).ok);
+  const resolver = (key, server, tool) =>
+    (builtin.isBuiltinKey(key) || builtin.isBuiltinCall(server, tool)) ? { server: 'pingly', tool: 'preview_file' } : null;
+  const detNative = detectCalls({ toolCalls: [{ id: 'x1', name: 'pingly__preview_file', arguments: { path: 'a.md' } }] }, 'native', manager, resolver);
+  check('detectCalls (native) marks builtin resolved', detNative.calls.length === 1 && detNative.calls[0].builtin === true && detNative.calls[0].unresolved === false);
+  const detPrompted = detectCalls({ text: '```tool-call\n{"server":"pingly","tool":"preview_file","args":{"path":"a.md"}}\n```' }, 'prompted', manager, resolver);
+  check('detectCalls (prompted) marks builtin resolved', detPrompted.calls.length === 1 && detPrompted.calls[0].builtin === true && detPrompted.calls[0].key === 'pingly__preview_file');
+  const detUnknown = detectCalls({ toolCalls: [{ id: 'x2', name: 'pingly__nope', arguments: {} }] }, 'native', manager, resolver);
+  check('detectCalls leaves unknown pingly keys unresolved', detUnknown.calls.length === 1 && detUnknown.calls[0].unresolved === true);
 
   // 5) Disconnect kills the child; manager reports no tools.
   await manager.disconnect(serverCfg.id);

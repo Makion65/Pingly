@@ -14,6 +14,7 @@ const dlog = require('./debug-log');
 const { runToolTurn, stableJson } = require('./mcp/tool-loop');
 const { executeTool } = require('./mcp/tool-executor');
 const { probeEngine } = require('./mcp/tool-call-parser');
+const builtinTools = require('./mcp/builtin-tools');
 const autoTitle = require('./auto-title');
 
 const MAX_TEXT_CHARS = 100000;
@@ -183,16 +184,21 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
   // tools. Mode A ('native') when the engine honours function calling, else
   // mode B ('prompted') with the instruction block baked into the system
   // prompt snapshot (byte-stable for the whole thread — prefix-cache safety).
+  // Built-in tools (builtin-tools.js) ride along with every tool-enabled
+  // thread: their key/text/schema are appended to the frozen snapshot.
   async function snapshotToolCatalog(config) {
     if (!mcp || !config.mcp || config.mcp.enabled !== true || !mcp.hasReadyTools()) return null;
     const catalog = mcp.buildCatalog();
     if (!catalog.keys.length) return null;
+    catalog.keys = [...catalog.keys, builtinTools.BUILTIN_PREVIEW_KEY].sort();
     const probe = await engineSupportsNativeTools(config);
     if (probe.native) {
       return { mode: 'native', keys: catalog.keys, text: '' };
     }
     const text = mcp.buildCatalogText();
-    return text ? { mode: 'prompted', keys: catalog.keys, text } : null;
+    return text
+      ? { mode: 'prompted', keys: catalog.keys, text: `${text}\n${builtinTools.builtinCatalogText()}` }
+      : null;
   }
 
   const wrap = (fn) => async (event, payload) => {
@@ -239,6 +245,59 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
     return true;
   });
   handle('threads:search', (e, p) => threadStore.searchThreads(p && p.query));
+
+  // Additively apply the CURRENT tool catalog to an existing thread (one that
+  // was created before a new MCP server / built-in tool existed). Additive
+  // only: existing keys are never removed or reordered, so replayed history
+  // stays valid (stored tool calls keep referencing keys that still exist)
+  // and prefix-cache damage is minimized (new schemas append at the end).
+  // Cost: the thread's next message processes a slightly changed prompt prefix
+  // once — acceptable for older threads, which usually aren't in the server's
+  // parked-cache slots anyway.
+  handle('threads:upgradeTools', async (e, p) => {
+    const id = threadStore.assertThreadId(p && p.id);
+    const thread = threadStore.getThread(id);
+    if (!thread) throw new Error('Thread not found');
+    if (activeStreams.has(id)) throw new Error('A reply is still generating — try again once it finishes');
+    const config = getConfig();
+    const fresh = await snapshotToolCatalog(config);
+    if (!fresh) throw new Error('No tools available right now (MCP is off or no server is connected)');
+    const existing = thread.toolCatalog;
+    if (!existing) {
+      // Plain-chat thread (created with no catalog): adopt the current one
+      // wholesale. In prompted mode the instruction text must ride along in
+      // the system prompt too, exactly like threads:create does.
+      let systemPrompt = thread.systemPrompt || '';
+      if (fresh.mode === 'prompted' && fresh.text) systemPrompt = `${systemPrompt}\n\n${fresh.text}`;
+      threadStore.applyThreadUpgrade(id, {
+        systemPrompt,
+        toolCatalog: { mode: fresh.mode, keys: [...fresh.keys], text: fresh.text || '' }
+      });
+      return { added: [...fresh.keys] };
+    }
+    const have = new Set(existing.keys);
+    const missing = fresh.keys.filter((k) => !have.has(k));
+    if (!missing.length) return { added: [] };
+    const keys = [...existing.keys, ...missing]; // additive: old order preserved
+    let systemPrompt = thread.systemPrompt || '';
+    let text = existing.text || '';
+    if (existing.mode === 'prompted') {
+      // The model must SEE new tools in the prompt: append instruction lines
+      // for exactly the missing keys. (Native-mode threads get schemas
+      // rebuilt from `keys` on every send, so they need no text.)
+      const schemas = mcp.getToolSchemas(missing).concat(builtinTools.builtinToolSchemas(missing));
+      const lines = schemas.map((s) => `- ${s.function.name}: ${s.function.description}`);
+      if (lines.length) {
+        systemPrompt = `${systemPrompt}\n${lines.join('\n')}`;
+        text = text ? `${text}\n${lines.join('\n')}` : lines.join('\n');
+      }
+    }
+    threadStore.applyThreadUpgrade(id, {
+      systemPrompt,
+      toolCatalog: { mode: existing.mode, keys, text }
+    });
+    return { added: missing };
+  });
 
   // ---- Messages (per-turn delete / re-send) ----------------------------------
   // Delete drops the message AND everything after it: history must stay a
@@ -420,7 +479,9 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
     // server went away, so chat never blocks on MCP health).
     if (stored.toolCatalog && mcp && mcp.hasReadyTools()) {
       const catalog = stored.toolCatalog;
-      const tools = catalog.mode === 'native' ? mcp.getToolSchemas(catalog.keys) : undefined;
+      const tools = catalog.mode === 'native'
+        ? mcp.getToolSchemas(catalog.keys).concat(builtinTools.builtinToolSchemas(catalog.keys))
+        : undefined;
       let partial = '';
       let lastMetricsPush = 0;
       try {
@@ -432,6 +493,40 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
           mode: catalog.mode,
           tools,
           signal: controller.signal,
+          // Recognize built-in tool calls (native keys AND prompted server/tool
+          // blocks) so they never fall through to the "unknown tool" path.
+          builtinResolver: (key, server, tool) => {
+            if (builtinTools.isBuiltinKey(key) || builtinTools.isBuiltinCall(server, tool)) {
+              return { server: builtinTools.BUILTIN_SERVER_NAME, tool: builtinTools.BUILTIN_PREVIEW_TOOL };
+            }
+            return null;
+          },
+          builtins: {
+            // preview_file: main reads the file, then pushes it to THIS thread's
+            // window; the renderer opens it in the split-screen preview pane.
+            execute: async (call) => {
+              const start = Date.now();
+              if (call.tool !== builtinTools.BUILTIN_PREVIEW_TOOL) {
+                return { ok: false, result: `[Tool error] Unknown built-in tool "${call.server}.${call.tool}".`, truncated: false, durationMs: 0, error: 'unknown builtin' };
+              }
+              const requested = call.args && typeof call.args.path === 'string' ? call.args.path : '';
+              const res = builtinTools.readPreviewFile(requested);
+              if (!res.ok) {
+                return {
+                  ok: false,
+                  result: `[Tool error] Could not open "${requested || '(no path)'}": ${res.error}.`,
+                  truncated: false, durationMs: Date.now() - start, error: res.error
+                };
+              }
+              send('preview:openFile', { lang: res.lang, code: res.code, title: res.title, path: requested });
+              return {
+                ok: true,
+                result: `Opened ${res.title} in the preview pane (rendered as ${res.lang}, ${res.bytes} bytes). ` +
+                  'The user can see it now — do not paste the file contents into chat.',
+                truncated: false, durationMs: Date.now() - start, error: null
+              };
+            }
+          },
           onDelta: (delta, isReasoning) => {
             if (isReasoning) {
               metrics.onReasoningDelta(delta);

@@ -5,7 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const INVOKE_CHANNELS = new Set([
   'config:get', 'config:set',
-  'threads:list', 'threads:get', 'threads:create', 'threads:rename', 'threads:delete', 'threads:search',
+  'threads:list', 'threads:get', 'threads:create', 'threads:rename', 'threads:delete', 'threads:search', 'threads:upgradeTools',
   'messages:delete', 'messages:resend',
   'attachments:save', 'attachments:getDataUrl', 'attachments:setInclude',
   'dialog:pick', 'dialog:pickLauncher',
@@ -22,6 +22,7 @@ const EVENT_CHANNELS = {
   onMetrics: 'chat:metrics',
   onDone: 'chat:done',
   onToolActivity: 'chat:toolActivity',
+  onPreviewFile: 'preview:openFile',
   onServerState: 'server:state',
   onMcpState: 'mcp:state',
   onThreadsUpdated: 'threads:updated'
@@ -56,6 +57,8 @@ contextBridge.exposeInMainWorld('pingly', {
     rename: (id, title) => invoke('threads:rename', { id, title }),
     remove: (id) => invoke('threads:delete', { id }),
     search: (query) => invoke('threads:search', { query }),
+    // Additively adds tools that became available after the thread was created.
+    upgradeTools: (id) => invoke('threads:upgradeTools', { id }),
     onUpdated: (cb) => subscribe('onThreadsUpdated', cb)
   },
   messages: {
@@ -81,7 +84,9 @@ contextBridge.exposeInMainWorld('pingly', {
     onDelta: (cb) => subscribe('onDelta', cb),
     onMetrics: (cb) => subscribe('onMetrics', cb),
     onDone: (cb) => subscribe('onDone', cb),
-    onToolActivity: (cb) => subscribe('onToolActivity', cb)
+    onToolActivity: (cb) => subscribe('onToolActivity', cb),
+    // The assistant opened a file in the preview pane via pingly.preview_file.
+    onPreviewFile: (cb) => subscribe('onPreviewFile', cb)
   },
   mcp: {
     list: () => invoke('mcp:list'),

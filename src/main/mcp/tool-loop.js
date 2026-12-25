@@ -53,10 +53,32 @@ function humanError(err) {
 // Native mode: result.toolCalls with namespaced keys. Prompted mode: fenced
 // blocks parsed out of the text. Unresolved entries keep unresolved:true so
 // the loop can persist an error result the model can react to.
-function detectCalls(result, mode, manager) {
+//
+// builtinResolver(key, server, tool) -> { server, tool } | null lets the loop
+// recognize in-process built-in tools (builtin-tools.js) that no MCP server
+// provides; such entries carry builtin:true and are executed via
+// opts.builtins.execute instead of the MCP executor.
+function detectCalls(result, mode, manager, builtinResolver) {
+  const resolveBuiltin = (key, server, tool) =>
+    (typeof builtinResolver === 'function' && builtinResolver(key, server, tool)) || null;
   if (mode === 'native') {
     const calls = (Array.isArray(result.toolCalls) ? result.toolCalls : []).map((tc) => {
       const resolved = manager.resolveKey(tc.name);
+      if (!resolved) {
+        const b = resolveBuiltin(tc.name, null, null);
+        if (b) {
+          return {
+            callId: tc.id || `call_${crypto.randomUUID()}`,
+            key: `${b.server}__${b.tool}`,
+            server: b.server,
+            tool: b.tool,
+            serverId: null,
+            args: (tc.arguments && typeof tc.arguments === 'object') ? tc.arguments : {},
+            unresolved: false,
+            builtin: true
+          };
+        }
+      }
       return {
         callId: tc.id || `call_${crypto.randomUUID()}`,
         key: tc.name,
@@ -72,6 +94,21 @@ function detectCalls(result, mode, manager) {
   const parsed = parseToolCallBlocks(result.text);
   const calls = parsed.calls.map((p) => {
     const resolved = manager.findTool(p.server, p.tool);
+    if (!resolved) {
+      const b = resolveBuiltin(null, p.server, p.tool);
+      if (b) {
+        return {
+          callId: `call_${crypto.randomUUID()}`,
+          key: `${b.server}__${b.tool}`,
+          server: b.server,
+          tool: b.tool,
+          serverId: null,
+          args: p.args,
+          unresolved: false,
+          builtin: true
+        };
+      }
+    }
     return {
       callId: `call_${crypto.randomUUID()}`,
       key: resolved ? resolved.key : `${p.server}__${p.tool}`,
@@ -139,7 +176,7 @@ async function runToolTurn(opts) {
       throw err;
     }
 
-    const { calls, errors } = detectCalls(result, mode, manager);
+    const { calls, errors } = detectCalls(result, mode, manager, opts.builtinResolver);
     for (const e of errors) activity({ phase: 'note', text: e });
 
     if (calls.length === 0) {
@@ -191,6 +228,35 @@ async function runToolTurn(opts) {
       if (c.unresolved) {
         skip('error', `[Tool error] Unknown tool "${c.server}.${c.tool}" — it is not available on any connected MCP server.`);
         activity({ phase: 'done', activityId: c.callId, ok: false, bytes: 0, durationMs: 0, error: `unknown tool ${c.server}.${c.tool}` });
+        continue;
+      }
+
+      // Built-in tools (builtin-tools.js) run in-process — no MCP server, no
+      // callTool round-trip. Same persistence + activity shape as MCP calls.
+      if (c.builtin) {
+        if (!opts.builtins || typeof opts.builtins.execute !== 'function') {
+          skip('error', '[Tool error] Built-in tools are unavailable in this build.');
+          continue;
+        }
+        const activityId = crypto.randomUUID();
+        activity({ phase: 'start', activityId, server: c.server, tool: c.tool, args: c.args });
+        let bexec;
+        try {
+          bexec = await opts.builtins.execute(c);
+        } catch (err) {
+          if (err && err.name === 'AbortError') { stop = 'abort'; skip('aborted', '[Aborted while this call was running.]'); continue; }
+          bexec = { ok: false, result: `[Tool error] ${humanError(err)}`, truncated: false, durationMs: 0, error: humanError(err) };
+        }
+        persist({
+          id: crypto.randomUUID(), role: 'tool', toolCallId: c.callId,
+          server: c.server, tool: c.tool, key: c.key, args: c.args,
+          result: bexec.result, status: bexec.ok ? 'ok' : 'error',
+          truncated: Boolean(bexec.truncated), durationMs: bexec.durationMs || 0, createdAt: now
+        });
+        activity({
+          phase: 'done', activityId, ok: Boolean(bexec.ok),
+          bytes: String(bexec.result || '').length, durationMs: bexec.durationMs || 0, error: bexec.error || null
+        });
         continue;
       }
 

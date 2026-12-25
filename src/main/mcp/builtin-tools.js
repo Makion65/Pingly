@@ -1,0 +1,127 @@
+'use strict';
+// Built-in (in-process) tools the assistant can call alongside MCP server
+// tools. Unlike MCP tools these run inside the main process — no server, no
+// stdio child. Currently one tool: preview_file, which opens a text file from
+// the user's disk in the app's split-screen preview pane.
+//
+// Pure module (no Electron imports), like the rest of src/main/mcp/: file
+// validation + reading happens here; the caller (ipc.js) owns pushing the
+// payload to the renderer and persistence.
+const fs = require('node:fs');
+const path = require('node:path');
+
+const BUILTIN_SERVER_NAME = 'pingly';
+const BUILTIN_PREVIEW_TOOL = 'preview_file';
+// Matches the <server>__<tool> namespacing McpManager uses on the wire.
+const BUILTIN_PREVIEW_KEY = `${BUILTIN_SERVER_NAME}__${BUILTIN_PREVIEW_TOOL}`;
+const MAX_PREVIEW_BYTES = 2 * 1024 * 1024; // the pane is for text, not binaries
+
+// File extension -> preview language, using the same keys the renderer's
+// preview pane understands (md renders formatted; html/js/css/svg render live;
+// everything else falls back to a plain code view).
+const LANG_BY_EXT = {
+  md: 'md', markdown: 'md',
+  html: 'html', htm: 'html', xhtml: 'xhtml',
+  svg: 'svg', xml: 'xml',
+  js: 'js', mjs: 'js', cjs: 'js', ts: 'ts', jsx: 'jsx', tsx: 'tsx',
+  css: 'css', scss: 'css',
+  json: 'json', csv: 'csv', yml: 'yml', yaml: 'yml',
+  py: 'py', sh: 'sh', bat: 'bat', ps1: 'ps1', txt: 'txt'
+};
+
+const PREVIEW_TOOL_DEF = {
+  name: BUILTIN_PREVIEW_TOOL,
+  description:
+    "Open a file from the user's disk in Pingly's split-screen Preview pane. " +
+    'Markdown files render formatted; HTML/JS/CSS render live; other text files ' +
+    'show as code. Use this whenever the user asks to show, open, or preview a ' +
+    'file (e.g. "show me that .md file in the preview") instead of pasting its ' +
+    'contents into chat. The file appears in the pane automatically; this tool ' +
+    'returns only a short confirmation.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      path: {
+        type: 'string',
+        description: 'Absolute path of the file to preview, e.g. D:\\Gunwitch\\chapters\\05-chapter.md'
+      }
+    },
+    required: ['path']
+  }
+};
+
+/** Namespaced-key predicate (native mode / prompted replay keys). */
+function isBuiltinKey(key) {
+  return key === BUILTIN_PREVIEW_KEY;
+}
+
+/** Server+tool-name predicate (prompted mode blocks). */
+function isBuiltinCall(serverName, toolName) {
+  return String(serverName || '').toLowerCase() === BUILTIN_SERVER_NAME &&
+    toolName === BUILTIN_PREVIEW_TOOL;
+}
+
+/** OpenAI-style schemas for the built-in tools whose keys are in the catalog. */
+function builtinToolSchemas(keys) {
+  const wanted = Array.isArray(keys) && keys.length ? new Set(keys) : null;
+  if (wanted && !wanted.has(BUILTIN_PREVIEW_KEY)) return [];
+  return [{
+    type: 'function',
+    function: {
+      name: BUILTIN_PREVIEW_KEY,
+      description: PREVIEW_TOOL_DEF.description,
+      parameters: PREVIEW_TOOL_DEF.inputSchema
+    }
+  }];
+}
+
+/** Prompted-mode catalog lines for the built-ins (same shape as McpManager's
+ *  server list, so they can simply be appended to buildCatalogText()). */
+function builtinCatalogText() {
+  const params = Object.entries(PREVIEW_TOOL_DEF.inputSchema.properties)
+    .map(([k, v]) => `${k}: ${v.type}`)
+    .join(', ');
+  return [
+    `- ${BUILTIN_SERVER_NAME}`,
+    `  - ${PREVIEW_TOOL_DEF.name}(${params}) — open a file from the user's disk in the app's preview pane`
+  ].join('\n');
+}
+
+function langForPath(filePath) {
+  const ext = path.extname(String(filePath || '')).toLowerCase().slice(1);
+  return LANG_BY_EXT[ext] || 'txt';
+}
+
+/**
+ * Validate + read a file for preview. Never throws.
+ * @returns {{ok: true, lang: string, code: string, title: string, bytes: number}
+ *          | {ok: false, error: string}}
+ */
+function readPreviewFile(rawPath) {
+  const p = String(rawPath || '').trim();
+  if (!p) return { ok: false, error: 'no path given' };
+  if (!path.isAbsolute(p)) return { ok: false, error: `path is not absolute: ${p}` };
+  let st;
+  try { st = fs.statSync(p); } catch (err) { return { ok: false, error: `cannot stat: ${err.message}` }; }
+  if (!st.isFile()) return { ok: false, error: 'not a regular file' };
+  if (st.size > MAX_PREVIEW_BYTES) {
+    return { ok: false, error: `file is too large to preview (${st.size} bytes; limit is ${MAX_PREVIEW_BYTES})` };
+  }
+  let buf;
+  try { buf = fs.readFileSync(p); } catch (err) { return { ok: false, error: `cannot read: ${err.message}` }; }
+  if (buf.includes(0)) return { ok: false, error: 'file looks binary — the preview pane only shows text files' };
+  return { ok: true, lang: langForPath(p), code: buf.toString('utf8'), title: path.basename(p), bytes: buf.length };
+}
+
+module.exports = {
+  BUILTIN_SERVER_NAME,
+  BUILTIN_PREVIEW_TOOL,
+  BUILTIN_PREVIEW_KEY,
+  MAX_PREVIEW_BYTES,
+  isBuiltinKey,
+  isBuiltinCall,
+  builtinToolSchemas,
+  builtinCatalogText,
+  langForPath,
+  readPreviewFile
+};

@@ -50,6 +50,7 @@
     renameThread: (id, title) => unwrap(api.threads.rename(id, title)),
     deleteThread: (id) => unwrap(api.threads.remove(id)),
     searchThreads: (query) => unwrap(api.threads.search(query)),
+    upgradeThreadTools: (id) => unwrap(api.threads.upgradeTools(id)),
     onThreadsUpdated: (cb) => api.threads.onUpdated(cb),
     // messages (delete a turn / re-send a user turn)
     deleteMessage: (threadId, messageId) => unwrap(api.messages.remove(threadId, messageId)),
@@ -68,6 +69,7 @@
     onMetrics: (cb) => api.chat.onMetrics(cb),
     onDone: (cb) => api.chat.onDone(cb),
     onToolActivity: (cb) => api.chat.onToolActivity(cb),
+    onPreviewFile: (cb) => api.chat.onPreviewFile(cb),
     // mcp
     listMcpServers: () => unwrap(api.mcp.list()),
     saveMcp: (mcpConfig) => unwrap(api.mcp.save(mcpConfig)),
