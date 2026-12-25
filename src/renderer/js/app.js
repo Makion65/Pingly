@@ -169,6 +169,32 @@
     }
   }
 
+  // Rename by id — used by the header button AND the sidebar right-click
+  // menu. A manual rename sets titleLocked in the main process, so the AI
+  // auto-namer (src/main/auto-title.js) never touches this title again:
+  // this is also the permanent "stop polishing" switch for a thread.
+  async function renameThreadById(id, currentTitle) {
+    const next = await askText('Rename conversation', currentTitle || 'New chat');
+    if (next === null) return; // user cancelled
+    if (!next) {
+      window.PinglyUi.toast('Give the conversation a name', 'error');
+      return;
+    }
+    try {
+      await window.PinglyIpc.renameThread(id, next);
+      if (id === currentThreadId) {
+        const titleEl = $('chat-title');
+        if (titleEl) titleEl.textContent = next;
+      }
+      if (window.ThreadSidebar && window.ThreadSidebar.refresh) {
+        await window.ThreadSidebar.refresh();
+      }
+      window.PinglyUi.toast('Conversation renamed');
+    } catch (err) {
+      window.PinglyUi.toast(err.message, 'error');
+    }
+  }
+
   async function renameCurrentThread() {
     if (!currentThreadId) {
       window.PinglyUi.toast('No conversation selected');
@@ -176,19 +202,27 @@
     }
     const titleEl = $('chat-title');
     const current = titleEl ? titleEl.textContent.trim() : '';
-    const next = await askText('Rename conversation', current || 'New chat');
-    if (next === null) return; // user cancelled
-    if (!next) {
-      window.PinglyUi.toast('Give the conversation a name', 'error');
-      return;
-    }
+    await renameThreadById(currentThreadId, current);
+  }
+
+  // Delete by id — header button and sidebar right-click menu. Deleting the
+  // open conversation also clears the chat view and the header toggles.
+  async function deleteThreadById(id) {
+    const ok = await askConfirm(
+      'Delete this conversation and its attachments? This cannot be undone.',
+      'Delete'
+    );
+    if (!ok) return;
     try {
-      await window.PinglyIpc.renameThread(currentThreadId, next);
-      if (titleEl) titleEl.textContent = next;
-      if (window.ThreadSidebar && window.ThreadSidebar.refresh) {
-        await window.ThreadSidebar.refresh();
+      await window.PinglyIpc.deleteThread(id);
+      if (id === currentThreadId) {
+        currentThreadId = null;
+        refreshWebSearchButton();
+        if (window.ChatView) window.ChatView.clearCurrentThread();
+        if (window.ThreadSidebar) window.ThreadSidebar.setCurrent(null);
       }
-      window.PinglyUi.toast('Conversation renamed');
+      if (window.ThreadSidebar) await window.ThreadSidebar.refresh();
+      window.PinglyUi.toast('Conversation deleted');
     } catch (err) {
       window.PinglyUi.toast(err.message, 'error');
     }
@@ -199,24 +233,7 @@
       window.PinglyUi.toast('No conversation selected');
       return;
     }
-    const ok = await askConfirm(
-      'Delete this conversation and its attachments? This cannot be undone.',
-      'Delete'
-    );
-    if (!ok) return;
-    try {
-      await window.PinglyIpc.deleteThread(currentThreadId);
-      currentThreadId = null;
-      refreshWebSearchButton();
-      if (window.ChatView) window.ChatView.clearCurrentThread();
-      if (window.ThreadSidebar) {
-        window.ThreadSidebar.setCurrent(null);
-        await window.ThreadSidebar.refresh();
-      }
-      window.PinglyUi.toast('Conversation deleted');
-    } catch (err) {
-      window.PinglyUi.toast(err.message, 'error');
-    }
+    await deleteThreadById(currentThreadId);
   }
 
   // Additively applies tools that became available after this conversation was
@@ -751,7 +768,9 @@ async function boot() {
       if (window.ThreadSidebar) {
         window.ThreadSidebar.init({
           onSelect: (threadId) => selectThread(threadId),
-          onNew: () => createThread()
+          onNew: () => createThread(),
+          onRename: (threadId, currentTitle) => renameThreadById(threadId, currentTitle),
+          onDelete: (threadId) => deleteThreadById(threadId)
         });
         // Guard against a hanging IPC invoke: refresh() must never block
         // boot(), or the server pill stays "Checking…" and showView never

@@ -6,6 +6,8 @@
 
   const els = {};
   let onSelect = null;          // (threadId) => void  — set by app.js
+  let onRename = null;          // (threadId, currentTitle) => void — set by app.js
+  let onDelete = null;          // (threadId) => void — set by app.js
   let currentId = null;
   let threads = [];
   let searchTimer = null;
@@ -57,6 +59,17 @@
       btn.addEventListener('click', () => {
         if (onSelect) onSelect(t.id);
       });
+      // Right-click: rename/delete straight from the list (messenger-style).
+      // preventDefault claims the right-click before context-menu.js's
+      // document-level handler sees it, so only our menu shows.
+      btn.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        if (!window.PinglyContextMenu) return;
+        const items = [];
+        if (onRename) items.push({ label: '✏  Rename…', onClick: () => onRename(t.id, t.title) });
+        if (onDelete) items.push({ label: '🗑  Delete…', onClick: () => onDelete(t.id) });
+        window.PinglyContextMenu.show(e.clientX, e.clientY, items);
+      });
       els.list.appendChild(btn);
     }
   }
@@ -88,6 +101,8 @@
 
   function init(handlers) {
     onSelect = handlers.onSelect;
+    onRename = handlers.onRename || null;
+    onDelete = handlers.onDelete || null;
     els.list = document.getElementById('thread-list');
     els.search = document.getElementById('thread-search');
     els.newChat = document.getElementById('btn-new-chat');
