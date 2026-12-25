@@ -45,6 +45,12 @@ machine (or LAN), so conversations, files, and settings never leave your compute
 - Tools are namespaced per server (`server__tool`) and the model can call them in a
   multi-step loop. Click **Tools** on any connected server to pick exactly which tools
   it may use (per-tool checkboxes, like Cline) — or leave it on *all tools allowed*.
+- **Whole-PC file access in one click**: the **+ Filesystem server (all drives)** button
+  asks for confirmation, then prefills an `@modelcontextprotocol/server-filesystem`
+  entry allowed on every drive found (`C:\`, `D:\`, …). Turning on the global
+  "Enable MCP tool calling" toggle also shows a safety confirmation.
+- Note: a conversation's tool list is frozen when it is created — after changing MCP
+  settings, **start a new conversation** for the model to see the new tools.
 - Tool servers are managed in the main process with connection health reporting, and
   a headless fixture server is included for testing: `npm run mcp:test`.
 

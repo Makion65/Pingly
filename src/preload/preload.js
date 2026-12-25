@@ -12,7 +12,7 @@ const INVOKE_CHANNELS = new Set([
   'chat:send', 'chat:cancel',
   'server:status', 'server:start', 'server:stop', 'server:listModels',
   'models:switch',
-  'mcp:list', 'mcp:save', 'mcp:test-tool', 'mcp:probe',
+  'mcp:list', 'mcp:save', 'mcp:test-tool', 'mcp:probe', 'mcp:listDrives',
   'app:openExternal',
   'clipboard:readText', 'clipboard:writeText', 'files:saveAs'
 ]);
@@ -88,6 +88,7 @@ contextBridge.exposeInMainWorld('pingly', {
     save: (mcpConfig) => invoke('mcp:save', { mcp: mcpConfig }),
     testTool: (serverId, toolName, args) => invoke('mcp:test-tool', { serverId, toolName, args }),
     probe: () => invoke('mcp:probe'),
+    listDrives: () => invoke('mcp:listDrives'),
     onState: (cb) => subscribe('onMcpState', cb)
   },
   server: {

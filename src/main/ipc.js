@@ -621,6 +621,22 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
   // Whether the current engine honours native function calling (Settings info
   // line; also decides mode A vs mode B for new threads).
   handle('mcp:probe', async () => engineSupportsNativeTools(getConfig()));
+  // Drive roots for the Settings "Filesystem server" preset (Windows: probe
+  // A:–Z: and keep the ones that exist; other platforms: just "/").
+  handle('mcp:listDrives', () => {
+    const drives = [];
+    if (process.platform === 'win32') {
+      for (let code = 65; code <= 90; code++) {
+        const root = `${String.fromCharCode(code)}:\\`;
+        try {
+          if (fs.existsSync(root)) drives.push(root);
+        } catch { /* probe failures are not fatal */ }
+      }
+    } else {
+      drives.push('/');
+    }
+    return drives;
+  });
 
   handle('app:openExternal', (e, p) => {
     if (typeof p.url === 'string' && /^https?:\/\//i.test(p.url)) {

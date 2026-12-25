@@ -472,17 +472,18 @@
     });
   }
 
-  function openMcpEditor(serverId) {
+  function openMcpEditor(serverId, preset) {
     const srv = (mcpDraft.servers || []).find((s) => s.id === serverId) || null;
+    const base = srv || preset || null;
     mcpEditingId = srv ? srv.id : newServerId();
-    $('mcp-ed-name').value = srv ? (srv.name || '') : '';
-    $('mcp-ed-transport').value = srv ? (srv.transport || 'stdio') : 'stdio';
-    $('mcp-ed-command').value = srv ? (srv.command || '') : '';
-    $('mcp-ed-args').value = srv && Array.isArray(srv.args) ? srv.args.join('\n') : '';
-    $('mcp-ed-cwd').value = srv ? (srv.cwd || '') : '';
-    $('mcp-ed-env').value = srv && srv.env ? Object.entries(srv.env).map(([k, v]) => `${k}=${v}`).join('\n') : '';
-    $('mcp-ed-url').value = srv ? (srv.url || '') : '';
-    $('mcp-ed-headers').value = srv && srv.headers ? Object.entries(srv.headers).map(([k, v]) => `${k}=${v}`).join('\n') : '';
+    $('mcp-ed-name').value = base ? (base.name || '') : '';
+    $('mcp-ed-transport').value = base ? (base.transport || 'stdio') : 'stdio';
+    $('mcp-ed-command').value = base ? (base.command || '') : '';
+    $('mcp-ed-args').value = base && Array.isArray(base.args) ? base.args.join('\n') : '';
+    $('mcp-ed-cwd').value = base ? (base.cwd || '') : '';
+    $('mcp-ed-env').value = base && base.env ? Object.entries(base.env).map(([k, v]) => `${k}=${v}`).join('\n') : '';
+    $('mcp-ed-url').value = base ? (base.url || '') : '';
+    $('mcp-ed-headers').value = base && base.headers ? Object.entries(base.headers).map(([k, v]) => `${k}=${v}`).join('\n') : '';
     $('mcp-ed-msg').textContent = '';
     updateMcpTransportFields();
     $('mcp-editor').classList.remove('hidden');
@@ -492,6 +493,36 @@
   function closeMcpEditor() {
     mcpEditingId = null;
     $('mcp-editor').classList.add('hidden');
+  }
+
+  // One-click filesystem server: prefills the editor with
+  // @modelcontextprotocol/server-filesystem allowed on every detected drive
+  // root, so the model gets whole-PC file access. Deliberately requires an
+  // explicit confirmation and still lands in the editor (not saved) so the
+  // folders can be narrowed before anything is written.
+  async function addFilesystemServer() {
+    const api = window.PinglyApp && window.PinglyApp.askConfirm;
+    const ok = typeof api === 'function'
+      ? await api(
+        'Add a full-access filesystem server?',
+        'This creates an @modelcontextprotocol/server-filesystem entry allowed on every drive found on this PC, giving the model read/write access to the whole system. You can narrow the folders in the editor before saving.'
+      )
+      : window.confirm('Add a full-access filesystem server (every drive)?');
+    if (!ok) return;
+    let drives = [];
+    try {
+      drives = await window.PinglyIpc.listMcpDrives();
+    } catch { /* fall back to C:\ below */ }
+    if (!Array.isArray(drives) || !drives.length) drives = ['C:\\'];
+    openMcpEditor(null, {
+      name: 'filesystem',
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', '@modelcontextprotocol/server-filesystem'].concat(drives),
+      cwd: '',
+      env: {}
+    });
+    setMcpMsg('Filesystem preset filled in — adjust the folders if you like, then press "Save server" and "Save MCP settings".');
   }
 
   function updateMcpTransportFields() {
@@ -684,11 +715,28 @@
 
     // ---- MCP section ----
     if (els.setMcpEnabled) {
-      els.setMcpEnabled.addEventListener('change', () => {
+      els.setMcpEnabled.addEventListener('change', async () => {
+        // Safety popup: turning MCP on is what lets the model run tools from
+        // connected servers (file access, shell, whatever they expose).
+        if (els.setMcpEnabled.checked) {
+          const api = window.PinglyApp && window.PinglyApp.askConfirm;
+          const ok = typeof api === 'function'
+            ? await api(
+              'Enable MCP tool calling?',
+              'This lets the model run tools from connected MCP servers — e.g. reading and writing files on this PC. Only continue if you trust the servers and the models you use.'
+            )
+            : window.confirm('Enable MCP tool calling? The model will be able to run tools from connected servers.');
+          if (!ok) {
+            els.setMcpEnabled.checked = false; // revert; draft stays untouched
+            return;
+          }
+        }
         mcpDraft.enabled = els.setMcpEnabled.checked;
       });
     }
     $('btn-mcp-add').addEventListener('click', () => openMcpEditor(null));
+    const btnMcpAddFs = $('btn-mcp-add-fs');
+    if (btnMcpAddFs) btnMcpAddFs.addEventListener('click', addFilesystemServer);
     $('btn-mcp-ed-save').addEventListener('click', saveMcpEditor);
     $('btn-mcp-ed-cancel').addEventListener('click', closeMcpEditor);
     $('mcp-ed-transport').addEventListener('change', updateMcpTransportFields);

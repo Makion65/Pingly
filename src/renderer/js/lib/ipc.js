@@ -73,6 +73,7 @@
     saveMcp: (mcpConfig) => unwrap(api.mcp.save(mcpConfig)),
     testMcpTool: (serverId, toolName, args) => unwrap(api.mcp.testTool(serverId, toolName, args)),
     probeMcpTools: () => unwrap(api.mcp.probe()),
+    listMcpDrives: () => unwrap(api.mcp.listDrives()),
     onMcpState: (cb) => api.mcp.onState(cb),
     // server + misc
     getServerStatus: () => unwrap(api.server.status()),
