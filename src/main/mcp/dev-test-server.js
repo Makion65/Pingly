@@ -144,25 +144,39 @@ async function runTest() {
   const status = manager.listStatus();
   check('listStatus reports ready + 4 tools', status.length === 1 && status[0].status === 'ready' && status[0].toolCount === 4);
 
-  // 4b) Built-in tools (pingly.preview_file) — predicates, schemas, file read.
-  check('builtin key predicate', builtin.isBuiltinKey('pingly__preview_file') && !builtin.isBuiltinKey('fixture__echo'));
-  check('builtin call predicate', builtin.isBuiltinCall('pingly', 'preview_file') && !builtin.isBuiltinCall('filesystem', 'read_file'));
+  // 4b) Built-in tools (pingly.preview_file / pingly.web_search) — predicates,
+  //     schemas, catalog text, file read.
+  check('builtin key predicate', builtin.isBuiltinKey('pingly__preview_file') && builtin.isBuiltinKey('pingly__web_search') && !builtin.isBuiltinKey('fixture__echo'));
+  check('builtin call predicate', builtin.isBuiltinCall('pingly', 'preview_file') && builtin.isBuiltinCall('pingly', 'web_search') && !builtin.isBuiltinCall('filesystem', 'read_file'));
   const bSchemas = builtin.builtinToolSchemas(['fixture__echo', 'pingly__preview_file']);
   check('builtin schema shape', bSchemas.length === 1 && bSchemas[0].function.name === 'pingly__preview_file' &&
     Array.isArray(bSchemas[0].function.parameters.required));
+  check('web schema only when keyed', builtin.builtinToolSchemas(['pingly__web_search']).some((s) => s.function.name === 'pingly__web_search') &&
+    bSchemas.every((s) => s.function.name !== 'pingly__web_search'));
   check('builtin schemas respect frozen keys', builtin.builtinToolSchemas(['fixture__echo']).length === 0);
   check('builtin catalog text lists the tool', builtin.builtinCatalogText().includes('preview_file(path: string)'));
+  check('catalog text lists web search only when enabled', builtin.builtinCatalogText({ web: true }).includes('web_search(query: string') &&
+    !builtin.builtinCatalogText().includes('web_search'));
   check('lang mapping', builtin.langForPath('a\\b.MD') === 'md' && builtin.langForPath('a\\b.html') === 'html' && builtin.langForPath('a\\b.bin') === 'txt');
   const selfRead = builtin.readPreviewFile(__filename);
   check('readPreviewFile reads a text file', selfRead.ok && selfRead.lang === 'js' && selfRead.title === 'dev-test-server.js' && selfRead.code.length > 0);
   check('readPreviewFile rejects relative path', !builtin.readPreviewFile('relative/path.md').ok);
   check('readPreviewFile rejects missing file', !builtin.readPreviewFile(`${__dirname}\\no-such-file-42.md`).ok);
-  const resolver = (key, server, tool) =>
-    (builtin.isBuiltinKey(key) || builtin.isBuiltinCall(server, tool)) ? { server: 'pingly', tool: 'preview_file' } : null;
+  // Mirrors ipc.js's builtinResolver: identify the SPECIFIC built-in before
+  // the generic preview fallback (isBuiltinKey now covers both tools).
+  const resolver = (key, server, tool) => {
+    if (key === builtin.BUILTIN_WEB_KEY ||
+        (String(server || '').toLowerCase() === 'pingly' && tool === builtin.BUILTIN_WEB_TOOL)) {
+      return { server: 'pingly', tool: builtin.BUILTIN_WEB_TOOL };
+    }
+    return (builtin.isBuiltinKey(key) || builtin.isBuiltinCall(server, tool)) ? { server: 'pingly', tool: 'preview_file' } : null;
+  };
   const detNative = detectCalls({ toolCalls: [{ id: 'x1', name: 'pingly__preview_file', arguments: { path: 'a.md' } }] }, 'native', manager, resolver);
   check('detectCalls (native) marks builtin resolved', detNative.calls.length === 1 && detNative.calls[0].builtin === true && detNative.calls[0].unresolved === false);
   const detPrompted = detectCalls({ text: '```tool-call\n{"server":"pingly","tool":"preview_file","args":{"path":"a.md"}}\n```' }, 'prompted', manager, resolver);
   check('detectCalls (prompted) marks builtin resolved', detPrompted.calls.length === 1 && detPrompted.calls[0].builtin === true && detPrompted.calls[0].key === 'pingly__preview_file');
+  const detWeb = detectCalls({ toolCalls: [{ id: 'w1', name: 'pingly__web_search', arguments: { query: 'x' } }] }, 'native', manager, resolver);
+  check('detectCalls (native) resolves web_search builtin', detWeb.calls.length === 1 && detWeb.calls[0].builtin === true && detWeb.calls[0].tool === 'web_search');
   const detUnknown = detectCalls({ toolCalls: [{ id: 'x2', name: 'pingly__nope', arguments: {} }] }, 'native', manager, resolver);
   check('detectCalls leaves unknown pingly keys unresolved', detUnknown.calls.length === 1 && detUnknown.calls[0].unresolved === true);
 

@@ -4,3 +4,6 @@ data/
 dist/
 release/
 package-lock.json.bak
+# The real key lives in data/tavily-key.txt (ignored above); this guards
+# against a stray key file being dropped back at the project root.
+TavilyKey.txt

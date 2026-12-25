@@ -142,6 +142,7 @@
       if (window.ThreadSidebar) window.ThreadSidebar.setCurrent(currentThreadId);
       if (window.ChatView) window.ChatView.openThread(thread);
       showView('chat');
+      refreshWebSearchButton();
     } catch (err) {
       window.PinglyUi.toast(`Could not open conversation: ${err.message}`, 'error');
     }
@@ -206,6 +207,7 @@
     try {
       await window.PinglyIpc.deleteThread(currentThreadId);
       currentThreadId = null;
+      refreshWebSearchButton();
       if (window.ChatView) window.ChatView.clearCurrentThread();
       if (window.ThreadSidebar) {
         window.ThreadSidebar.setCurrent(null);
@@ -230,6 +232,7 @@
     try {
       const res = await window.PinglyIpc.upgradeThreadTools(currentThreadId);
       const added = res && Array.isArray(res.added) ? res.added : [];
+      refreshWebSearchButton(); // 🧰 may have just added web_search to this thread
       if (added.length) {
         window.PinglyUi.toast(`Added ${added.length} tool${added.length === 1 ? '' : 's'} — they work from your next message`);
       } else {
@@ -240,9 +243,99 @@
     }
   }
 
-  // The rename/delete/upgrade affordances already exist in index.html
-  // (#btn-rename / #btn-delete / #btn-upgrade-tools inside
-  // .chat-header-actions) — just wire them.
+  // Manually compact the open conversation: drop the oldest turns (summarized
+  // when possible) so the thread fits its context window again. Same machinery
+  // the automatic pre-send guard uses; the 🧹 button is the explicit trigger.
+  async function compactCurrentThread() {
+    if (!currentThreadId) {
+      window.PinglyUi.toast('No conversation selected');
+      return;
+    }
+    const ok = await askConfirm(
+      'Compact this conversation? The oldest messages will be summarized and replaced, so they are no longer available to the model. Recent messages are kept. This cannot be undone.',
+      'Compact'
+    );
+    if (!ok) return;
+    try {
+      let res = await window.PinglyIpc.compactThread(currentThreadId);
+      if (window.ChatView && window.ChatView.reloadCurrent) await window.ChatView.reloadCurrent();
+      if (!res || !res.dropped) {
+        // The estimator says everything fits — but the server's own counter can
+        // still disagree (tokenizer variance on JSON-heavy threads). Offer the
+        // force bypass instead of a dead end.
+        const est = res && res.tokens
+          ? ` (~${res.tokens.toLocaleString()} of ~${Number(res.budget || 0).toLocaleString()} prompt tokens)`
+          : '';
+        const forced = await askConfirm(
+          `Pingly's estimate says this conversation fits its context window${est}, but if you keep hitting context-window errors, force-compacting drops the oldest turns with extra headroom. Force compact anyway?`,
+          'Force compact'
+        );
+        if (!forced) return;
+        res = await window.PinglyIpc.compactThread(currentThreadId, undefined, true);
+        if (window.ChatView && window.ChatView.reloadCurrent) await window.ChatView.reloadCurrent();
+        if (!res || !res.dropped) {
+          window.PinglyUi.toast('Force compaction found nothing to drop — this conversation is genuinely small');
+          return;
+        }
+      }
+      if (res.overflow) {
+        window.PinglyUi.toast('Compacted, but the newest messages alone still exceed the context window', 'error');
+      } else {
+        const n = res.dropped;
+        window.PinglyUi.toast(res.summary
+          ? `Compacted — summarized ${n} older message${n === 1 ? '' : 's'}`
+          : `Compacted — removed ${n} older message${n === 1 ? '' : 's'}`);
+      }
+    } catch (err) {
+      window.PinglyUi.toast(err.message, 'error');
+    }
+  }
+
+  // 🌐 web-search toggle. The built-in web_search key inside the thread's
+  // frozen tool catalog is the single source of truth (wire constant — the
+  // renderer cannot import main-process modules), so there is no separate
+  // flag to sync or migrate. The button re-reads the thread from main, so
+  // its lit/unlit state always mirrors what is stored.
+  const WEB_SEARCH_KEY = 'pingly__web_search';
+
+  async function refreshWebSearchButton() {
+    const btn = $('btn-web-search');
+    if (!btn) return;
+    let on = false;
+    if (currentThreadId) {
+      try {
+        const t = await window.PinglyIpc.getThread(currentThreadId);
+        const cat = t && t.toolCatalog;
+        on = Boolean(cat && Array.isArray(cat.keys) && cat.keys.includes(WEB_SEARCH_KEY));
+      } catch { /* thread may have been deleted mid-refresh */ }
+    }
+    btn.classList.toggle('active', on);
+    btn.title = on
+      ? 'Web search is ON for this conversation — the model can look things up online (click to turn off)'
+      : 'Web search is OFF for this conversation — click to let the model look things up online (Tavily)';
+  }
+
+  async function toggleWebSearch() {
+    if (!currentThreadId) {
+      window.PinglyUi.toast('No conversation selected');
+      return;
+    }
+    const btn = $('btn-web-search');
+    const turningOn = !(btn && btn.classList.contains('active'));
+    try {
+      const res = await window.PinglyIpc.setWebSearch(currentThreadId, turningOn);
+      await refreshWebSearchButton();
+      window.PinglyUi.toast(res && res.enabled
+        ? 'Web search ON — the model can look things up online from your next message'
+        : 'Web search OFF for this conversation');
+    } catch (err) {
+      window.PinglyUi.toast(err.message, 'error');
+    }
+  }
+
+  // The rename/delete/upgrade/web-search affordances already exist in
+  // index.html (#btn-rename / #btn-delete / #btn-upgrade-tools /
+  // #btn-web-search / #btn-compact inside .chat-header-actions) — just wire.
   function initThreadActions() {
     const btnRename = $('btn-rename');
     if (btnRename) btnRename.addEventListener('click', renameCurrentThread);
@@ -250,6 +343,11 @@
     if (btnDelete) btnDelete.addEventListener('click', deleteCurrentThread);
     const btnUpgrade = $('btn-upgrade-tools');
     if (btnUpgrade) btnUpgrade.addEventListener('click', upgradeCurrentThreadTools);
+    const btnCompact = $('btn-compact');
+    if (btnCompact) btnCompact.addEventListener('click', compactCurrentThread);
+    const btnWeb = $('btn-web-search');
+    if (btnWeb) btnWeb.addEventListener('click', toggleWebSearch);
+    refreshWebSearchButton();
   }
 
   // Live title updates from the main-process AI auto-namer

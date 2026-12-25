@@ -9,13 +9,19 @@ const configStore = require('./config-store');
 const threadStore = require('./thread-store');
 const attachmentStore = require('./attachment-store');
 const { streamChat, listModels } = require('./polystrata-client');
-const { StreamMetrics, estimatePromptChars } = require('./metrics');
+const { StreamMetrics, estimatePromptChars, CHARS_PER_TOKEN } = require('./metrics');
+const contextGuard = require('./context-guard');
 const dlog = require('./debug-log');
 const { runToolTurn, stableJson } = require('./mcp/tool-loop');
 const { executeTool } = require('./mcp/tool-executor');
 const { probeEngine } = require('./mcp/tool-call-parser');
 const builtinTools = require('./mcp/builtin-tools');
+const webSearch = require('./mcp/web-search');
+const { TAVILY_KEY_FILE } = require('./paths');
 const autoTitle = require('./auto-title');
+
+// Tavily key lives in data/ (gitignored); web-search.js stays Electron-free.
+webSearch.init({ keyFile: TAVILY_KEY_FILE });
 
 const MAX_TEXT_CHARS = 100000;
 const MAX_INLINE_TEXT_CHARS = 100000; // per text attachment inlined into the prompt
@@ -180,25 +186,30 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
     return nativeProbeCache;
   }
 
-  // Tool catalog snapshot for a NEW thread: null when MCP is off / no ready
-  // tools. Mode A ('native') when the engine honours function calling, else
-  // mode B ('prompted') with the instruction block baked into the system
-  // prompt snapshot (byte-stable for the whole thread — prefix-cache safety).
-  // Built-in tools (builtin-tools.js) ride along with every tool-enabled
-  // thread: their key/text/schema are appended to the frozen snapshot.
+  // Tool catalog snapshot for a NEW thread: null when there are no tools at
+  // all (MCP off/unready AND no Tavily key). Mode A ('native') when the
+  // engine honours function calling, else mode B ('prompted') with the
+  // instruction block baked into the system prompt snapshot (byte-stable for
+  // the whole thread — prefix-cache safety). Built-in tools ride along with
+  // every tool-enabled thread: preview_file always, web_search whenever a
+  // Tavily key exists — independently of MCP health, since it is plain HTTPS
+  // from the main process, not a stdio child.
   async function snapshotToolCatalog(config) {
-    if (!mcp || !config.mcp || config.mcp.enabled !== true || !mcp.hasReadyTools()) return null;
-    const catalog = mcp.buildCatalog();
-    if (!catalog.keys.length) return null;
-    catalog.keys = [...catalog.keys, builtinTools.BUILTIN_PREVIEW_KEY].sort();
+    const mcpReady = Boolean(mcp && config.mcp && config.mcp.enabled === true && mcp.hasReadyTools());
+    const web = webSearch.hasKey();
+    if (!mcpReady && !web) return null;
+    const mcpCatalog = mcpReady ? mcp.buildCatalog() : null;
+    const keys = mcpCatalog && mcpCatalog.keys.length ? [...mcpCatalog.keys] : [];
+    keys.push(builtinTools.BUILTIN_PREVIEW_KEY);
+    if (web) keys.push(builtinTools.BUILTIN_WEB_KEY);
     const probe = await engineSupportsNativeTools(config);
     if (probe.native) {
-      return { mode: 'native', keys: catalog.keys, text: '' };
+      return { mode: 'native', keys: keys.sort(), text: '' };
     }
-    const text = mcp.buildCatalogText();
-    return text
-      ? { mode: 'prompted', keys: catalog.keys, text: `${text}\n${builtinTools.builtinCatalogText()}` }
-      : null;
+    const parts = [];
+    if (mcpCatalog && mcpCatalog.keys.length) parts.push(mcp.buildCatalogText());
+    parts.push(builtinTools.builtinCatalogText({ web }));
+    return { mode: 'prompted', keys: keys.sort(), text: parts.join('\n') };
   }
 
   const wrap = (fn) => async (event, payload) => {
@@ -297,6 +308,340 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
       toolCatalog: { mode: existing.mode, keys, text }
     });
     return { added: missing };
+  });
+
+  // Per-conversation web-search toggle (the 🌐 button): adds or removes the
+  // built-in web_search key in the thread's frozen catalog. Adding is the
+  // same one-time cache-miss trade-off as threads:upgradeTools. Removing is
+  // replay-safe: stored tool-call messages simply reference a key that is no
+  // longer in the tools array. Prompted-mode threads keep their instruction
+  // lines in the system prompt (append-only history), but execution refuses
+  // web calls once the key is gone — clean "off" semantics without history
+  // rewrites.
+  handle('threads:setWebSearch', async (e, p) => {
+    const id = threadStore.assertThreadId(p && p.id);
+    const thread = threadStore.getThread(id);
+    if (!thread) throw new Error('Thread not found');
+    if (activeStreams.has(id)) throw new Error('A reply is still generating — try again once it finishes');
+    const enabled = Boolean(p && p.enabled);
+    if (enabled && !webSearch.hasKey()) {
+      throw new Error('No Tavily API key found — save a line starting with tvly- into data/tavily-key.txt, then try again');
+    }
+    const existing = thread.toolCatalog;
+    const has = Boolean(existing && Array.isArray(existing.keys) &&
+      existing.keys.includes(builtinTools.BUILTIN_WEB_KEY));
+    if (enabled === has) return { enabled: has, added: [], removed: [] };
+    if (enabled && !existing) {
+      // Plain-chat thread: adopt the current built-in toolkit wholesale,
+      // exactly like the no-catalog branch of threads:upgradeTools.
+      const fresh = await snapshotToolCatalog(getConfig());
+      if (!fresh) throw new Error('No tools available right now');
+      let systemPrompt = thread.systemPrompt || '';
+      if (fresh.mode === 'prompted' && fresh.text) systemPrompt = `${systemPrompt}\n\n${fresh.text}`;
+      threadStore.applyThreadUpgrade(id, {
+        systemPrompt,
+        toolCatalog: { mode: fresh.mode, keys: [...fresh.keys], text: fresh.text || '' }
+      });
+      return { enabled: true, added: [...fresh.keys], removed: [] };
+    }
+    const keys = existing.keys.slice();
+    if (enabled) {
+      keys.push(builtinTools.BUILTIN_WEB_KEY); // additive: old order preserved
+    } else {
+      keys.splice(keys.indexOf(builtinTools.BUILTIN_WEB_KEY), 1);
+    }
+    let systemPrompt = thread.systemPrompt || '';
+    let text = existing.text || '';
+    if (enabled && existing.mode === 'prompted') {
+      // The model must SEE the tool in prompted mode: append its instruction
+      // line(s) for exactly the key being added (upgradeTools pattern).
+      const schemas = builtinTools.builtinToolSchemas([builtinTools.BUILTIN_WEB_KEY]);
+      const lines = schemas.map((s) => `- ${s.function.name}: ${s.function.description}`);
+      if (lines.length) {
+        systemPrompt = `${systemPrompt}\n${lines.join('\n')}`;
+        text = text ? `${text}\n${lines.join('\n')}` : lines.join('\n');
+      }
+    }
+    threadStore.applyThreadUpgrade(id, {
+      systemPrompt,
+      toolCatalog: { mode: existing.mode, keys, text }
+    });
+    return {
+      enabled,
+      added: enabled ? [builtinTools.BUILTIN_WEB_KEY] : [],
+      removed: enabled ? [] : [builtinTools.BUILTIN_WEB_KEY]
+    };
+  });
+
+  // ---- Context compaction ------------------------------------------------------
+  // PolyStrata 400s instead of truncating when prompt + answer headroom exceeds
+  // the context window, and Pingly used to persist the user message before that
+  // rejection — every retry then failed harder. These helpers keep a thread
+  // inside its window BEFORE anything is sent or stored:
+  //   - estimate the upcoming request; if over budget, drop the oldest whole
+  //     turns (turn boundaries only, so tool calls/results are never orphaned);
+  //   - 'summarize' mode replaces the dropped range with an AI-written recap
+  //     (chunked map-reduce so the summarizer itself always fits), embedded in
+  //     the system prompt; 'trim' mode just drops the range; a failed
+  //     summarizer always falls back to trim so the send is never blocked.
+  // The note is rebuilt from systemPromptBase on every compaction, so repeated
+  // compactions replace each other instead of growing the prompt.
+
+  // Map-reduce summary of messages[0..keepFrom): condensed transcript split
+  // into context-window-sized chunks, each merged into the running summary by
+  // one small deterministic request (temp 0, thinking off — same side-request
+  // pattern as auto-title.js; a failure here is harmless because the caller
+  // falls back to trim).
+  async function summarizeDroppedRange(thread, config, keepFrom, existingSummary, budget) {
+    const chunkBudget = Math.max(2048, budget - 2048); // room for system + summary + output
+    const chunks = contextGuard.planSummaryChunks(thread.messages, 0, keepFrom, chunkBudget);
+    if (!chunks.length) throw new Error('Nothing to summarize');
+    let summary = existingSummary || '';
+    for (const chunk of chunks) {
+      const userContent = summary
+        ? `Existing summary of the earlier conversation:\n${summary}\n\n---\nMerged into one summary, add what happens in this next part of the transcript:\n\n${chunk}`
+        : `Summarize this part of the conversation:\n\n${chunk}`;
+      const result = await streamChat({
+        config: { ...config, temperature: 0, maxTokens: 1024, thinkingMode: 'off' },
+        messages: [
+          { role: 'system', content: contextGuard.SUMMARIZE_SYSTEM_PROMPT },
+          { role: 'user', content: userContent }
+        ],
+        onDelta: () => {}
+      });
+      const text = String((result && result.text) || '').trim();
+      if (text) summary = text; // the model returns the FULL merged summary
+    }
+    if (!summary) throw new Error('Summarizer returned no text');
+    if (summary.length > contextGuard.MAX_SUMMARY_CHARS) {
+      summary = `${summary.slice(0, contextGuard.MAX_SUMMARY_CHARS)}…`;
+    }
+    return summary;
+  }
+
+  // Thread ids currently being compacted. The guard runs BEFORE the stream is
+  // registered in activeStreams, so a manual 🧹 press could otherwise race a
+  // guard-initiated compaction on the same thread.
+  const compactingThreads = new Set();
+
+  // Wire-level char count of what would ACTUALLY be sent for a thread: the
+  // serialized outgoing messages (OpenAI envelopes, escaped tool-call args,
+  // inlined attachment data URLs) PLUS the native-mode tool schemas the
+  // request carries. This is what the server's tokenizer sees; converting to
+  // tokens needs a chars/token ratio — the thread's calibrated `tokenRatio`
+  // when known, else context-guard's conservative default. `extraMsg` (the
+  // not-yet-persisted user turn) is appended for pre-send estimates.
+  function outgoingWireChars(t, extraMsg) {
+    if (!t || typeof t !== 'object') return 0;
+    const thread = extraMsg
+      ? { ...t, messages: [...(Array.isArray(t.messages) ? t.messages : []), extraMsg] }
+      : t;
+    let chars = 0;
+    try {
+      chars = JSON.stringify(buildOutgoingMessages(thread)).length;
+    } catch {
+      // Unserializable attachment metadata etc. — fall back to raw stored-text
+      // chars rather than reporting a bogus zero (which would look like "fits").
+      let n = typeof thread.systemPrompt === 'string' ? thread.systemPrompt.length : 0;
+      for (const m of Array.isArray(thread.messages) ? thread.messages : []) {
+        n += contextGuard.estimateStoredMessageTokens(m) * CHARS_PER_TOKEN;
+      }
+      return n;
+    }
+    const cat = thread.toolCatalog;
+    if (cat && cat.mode === 'native') {
+      try {
+        // Built-in schemas ride every native request; MCP schemas only when a
+        // server is ready to provide them (built-in-only threads count too).
+        let schemas = builtinTools.builtinToolSchemas(cat.keys);
+        if (mcp && typeof mcp.getToolSchemas === 'function' && mcp.hasReadyTools()) {
+          schemas = mcp.getToolSchemas(cat.keys).concat(schemas);
+        }
+        chars += JSON.stringify(schemas).length;
+      } catch { /* schema read failed: estimate without them; the squeeze loop and server-truth recovery cover the rest */ }
+    }
+    return chars;
+  }
+
+  // Compact one conversation. opts: { force, budgetTokens }.
+  // Returns { dropped, mode, summary, overflow, tokens, budget }.
+  async function compactConversation(threadId, mode, opts) {
+    if (compactingThreads.has(threadId)) {
+      throw new Error('This conversation is already being compacted — try again in a moment');
+    }
+    compactingThreads.add(threadId);
+    try {
+      return await compactConversationInner(threadId, mode, opts);
+    } finally {
+      compactingThreads.delete(threadId);
+    }
+  }
+
+  async function compactConversationInner(threadId, mode, opts = {}) {
+    const config = getConfig();
+    const budget = contextGuard.promptBudgetTokens(config);
+    // Target the remainder must fit: the default budget; the 🧹 force-bypass
+    // shrinks it (the estimator said "fits" but the server kept disagreeing);
+    // opts.budgetTokens is an explicit cap used by the server-truth recovery
+    // path (never looser than the real budget).
+    let target = budget;
+    if (opts.force) target = Math.floor(budget * contextGuard.FORCE_COMPACT_FACTOR);
+    if (Number(opts.budgetTokens) > 0) target = Math.max(256, Math.min(target, Math.floor(Number(opts.budgetTokens))));
+
+    let dropped = 0;
+    let usedMode = mode;
+    let gotSummary = false;
+    let overflow = false;
+    let squeeze = 1;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const thread = threadStore.getThread(threadId);
+      if (!thread) throw new Error('Thread not found');
+      const msgs = Array.isArray(thread.messages) ? thread.messages : [];
+      const sysTokens = Math.ceil((typeof thread.systemPrompt === 'string' ? thread.systemPrompt.length : 0) / CHARS_PER_TOKEN);
+      // planCompaction works on STORED-text sizes (relative turn weights), but
+      // the target is wire-calibrated. Scale the plan budget by the factor the
+      // wire estimate shows over the stored estimate, so the first pass drops
+      // enough even when the server's tokenizer runs ~25% hot on JSON content.
+      const storedEst = contextGuard.estimateStoredTokens(thread);
+      const wireEst = contextGuard.wireTokens(outgoingWireChars(thread), thread.tokenRatio);
+      const scale = storedEst > 0 ? Math.max(1, wireEst / storedEst) : 1;
+      const planBudget = Math.max(0, Math.floor(target * squeeze) - sysTokens) / scale;
+      const plan = contextGuard.planCompaction(msgs, planBudget);
+      overflow = Boolean(plan && plan.overflow);
+      if (!plan || plan.dropped <= 0) break; // everything fits the (scaled) target
+
+      let summary = typeof thread.compactionSummary === 'string' && thread.compactionSummary.trim()
+        ? thread.compactionSummary.trim() : null;
+      let attemptMode = mode;
+      if (mode === 'summarize') {
+        try {
+          summary = await summarizeDroppedRange(thread, config, plan.keepFrom, summary, budget);
+        } catch (err) {
+          // Best-effort: a failed summarizer must never block the send — fall
+          // back to a plain trim (the user still gets their answer).
+          dlog('compact', `thread ${String(threadId).slice(0, 8)} summarize failed, trimming instead: ${err && err.message ? err.message : err}`);
+          attemptMode = 'trim';
+        }
+      }
+      const kept = msgs.slice(plan.keepFrom);
+      const base = thread.systemPromptBase || contextGuard.stripContextNote(thread.systemPrompt || '');
+      const systemPrompt = contextGuard.buildCompactedSystemPrompt(base, {
+        dropped: plan.dropped,
+        summary: attemptMode === 'summarize' ? summary : null
+      });
+      threadStore.applyCompaction(threadId, {
+        messages: kept,
+        systemPrompt,
+        systemPromptBase: base,
+        compactionSummary: attemptMode === 'summarize' ? summary : null
+      });
+      dropped += plan.dropped;
+      usedMode = attemptMode;
+      gotSummary = gotSummary || (attemptMode === 'summarize' && Boolean(summary));
+      dlog('compact', `thread ${String(threadId).slice(0, 8)}: dropped ${plan.dropped}/${msgs.length} messages (${attemptMode}${plan.overflow ? ', overflow' : ''}, attempt ${attempt + 1})`);
+      if (plan.overflow) break; // newest turn alone is over target: nothing left to gain
+      // Wire-verified: if the calibrated estimate STILL exceeds the target
+      // (estimator error), squeeze the plan harder and drop more.
+      const after = threadStore.getThread(threadId);
+      const afterEst = after ? contextGuard.wireTokens(outgoingWireChars(after), after.tokenRatio) : 0;
+      if (afterEst <= target) break;
+      squeeze *= 0.8;
+    }
+    const finalThread = threadStore.getThread(threadId);
+    const tokens = finalThread ? contextGuard.wireTokens(outgoingWireChars(finalThread), finalThread.tokenRatio) : 0;
+    return { dropped, mode: usedMode, summary: gotSummary, overflow, tokens, budget };
+  }
+
+  // Refuse-or-compact check used by chat:send, run BEFORE the user message is
+  // persisted so a turn that cannot fit never ratchets the conversation
+  // further over the limit. Over budget -> compact per Settings -> autoCompact.
+  async function ensureContextFits(threadId, thread, incomingMsg, config) {
+    const budget = contextGuard.promptBudgetTokens(config);
+    // Wire-level, calibrated estimate: serialize what would ACTUALLY be sent
+    // (envelopes, escaped tool-call args, inlined attachments, native tool
+    // schemas) and apply the thread's learned tokens-per-char ratio. The old
+    // stored-chars estimate under-counted JSON-heavy threads by ~25% and let
+    // the server 400 requests the guard called "fits".
+    const estFor = (t, extra) => contextGuard.wireTokens(outgoingWireChars(t, extra), t.tokenRatio);
+    const est = estFor(thread, incomingMsg);
+    if (est <= budget) return { dropped: 0 };
+    const mode = config.autoCompact === 'trim' || config.autoCompact === 'off' ? config.autoCompact : 'summarize';
+    if (mode === 'off') {
+      throw new Error(
+        `This conversation needs ~${est.toLocaleString()} tokens, but the ${Number(config.contextLimit).toLocaleString()}-token window leaves ~${budget.toLocaleString()} for prompts, and automatic compaction is off in Settings ("When the context window fills"). Use the 🧹 button to compact, delete older messages, or start a new conversation.`
+      );
+    }
+    dlog('compact', `thread ${String(threadId).slice(0, 8)} over budget (~${est.toLocaleString()} > ~${budget.toLocaleString()}); compacting (${mode})`);
+    const res = await compactConversation(threadId, mode);
+    const updated = threadStore.getThread(threadId);
+    const after = estFor(updated, incomingMsg);
+    if (after > budget) {
+      throw new Error(
+        `Even after compacting, this turn needs ~${after.toLocaleString()} tokens — the newest messages alone exceed the ${Number(config.contextLimit).toLocaleString()}-token window. Delete or re-send a smaller message, or raise the context window in Settings.`
+      );
+    }
+    return res;
+  }
+
+  // Server-truth recovery: PolyStrata's overflow 400 reports the request's
+  // REAL prompt size ("the prompt (130703 tokens) leaves 361 of the
+  // 131072-token context…"). When a request still slips past the pre-send
+  // guard (chars/token variance on JSON-heavy threads), this learns the
+  // server's true tokens-per-char ratio for the thread, persists it, compacts
+  // until the calibrated estimate fits the budget, and returns a friendly,
+  // actionable Error for the renderer. Returns null when `err` is not an
+  // overflow rejection — the caller rethrows the original then.
+  async function recoverFromContextOverflow(threadId, err) {
+    const parsed = contextGuard.parseContextOverflow(err && err.message);
+    if (!parsed || !(parsed.actualTokens > 0)) return null;
+    const thread = threadStore.getThread(threadId);
+    if (!thread) return null;
+    const config = getConfig();
+    const budget = contextGuard.promptBudgetTokens(config);
+    // The stored thread already includes the failed user turn (persisted
+    // before the request), so its wire chars are the rejected request's size.
+    const wireChars = outgoingWireChars(thread);
+    const ratio = contextGuard.calibrateTokenRatio(parsed.actualTokens, wireChars);
+    dlog('compact', `thread ${String(threadId).slice(0, 8)}: server overflow — ${parsed.actualTokens} real tokens vs ${wireChars} wire chars (ratio ${ratio ? ratio.toFixed(4) : 'n/a'}); compacting to fit`);
+    // Persist the learned ratio FIRST: every later estimate — this compaction's
+    // own verification, the pre-send guard, the 🧹 button — becomes
+    // server-accurate for this thread's content mix.
+    if (ratio) threadStore.applyCompaction(threadId, { messages: thread.messages, tokenRatio: ratio });
+    let res = null;
+    try {
+      res = await compactConversation(threadId, 'trim', { budgetTokens: budget });
+    } catch (cErr) {
+      dlog('compact', `thread ${String(threadId).slice(0, 8)}: recovery compaction failed: ${cErr && cErr.message ? cErr.message : cErr}`);
+    }
+    const n = res && Number(res.dropped) > 0 ? Number(res.dropped) : 0;
+    const limit = parsed.windowTokens || Number(config.contextLimit) || 0;
+    const head = `PolyStrata counted this request at ${parsed.actualTokens.toLocaleString()} tokens — over the ${limit.toLocaleString()}-token context window.`;
+    if (n > 0) {
+      return new Error(
+        `${head} Pingly removed ${n} older message${n === 1 ? '' : 's'} and calibrated its estimate to the server's counter. ` +
+        'Re-send your last message (the ↻ button on it) — it will fit now.'
+      );
+    }
+    return new Error(
+      `${head} Compaction found nothing older to drop — the newest messages alone exceed the window. ` +
+      'Shorten your message, delete older turns (🗑 on each), or raise the context window in Settings.'
+    );
+  }
+
+  // Manual compaction (🧹 button). Explicit user intent: defaults to
+  // 'summarize' even when the automatic guard is set to 'trim'. p.force is the
+  // bypass for when the estimator says "fits" but the server keeps 400ing.
+  handle('threads:compact', async (e, p) => {
+    const threadId = threadStore.assertThreadId(p && p.id);
+    const thread = threadStore.getThread(threadId);
+    if (!thread) throw new Error('Thread not found');
+    if (activeStreams.has(threadId)) throw new Error('A reply is still generating — try again once it finishes');
+    const config = getConfig();
+    const requested = p && p.mode;
+    const mode = requested === 'trim' || requested === 'summarize'
+      ? requested
+      : (config.autoCompact === 'trim' ? 'trim' : 'summarize');
+    return compactConversation(threadId, mode, { force: Boolean(p && p.force) });
   });
 
   // ---- Messages (per-turn delete / re-send) ----------------------------------
@@ -458,9 +803,17 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
       attachments: metas,
       createdAt: Date.now()
     };
+    const config = getConfig();
+
+    // Context guard: check BEFORE persisting the user message, so a turn that
+    // cannot fit never ratchets the conversation further over the limit (the
+    // old failure mode: the server 400s, the message stays stored, and every
+    // retry is bigger than the last). Over budget -> compact per Settings ->
+    // autoCompact ('summarize' | 'trim' | 'off').
+    await ensureContextFits(threadId, thread, userMsg, config);
+
     const stored = threadStore.appendMessage(threadId, userMsg); // returns the updated thread
 
-    const config = getConfig();
     const messages = buildOutgoingMessages(stored);
     const promptChars = estimatePromptChars(messages);
     const imageCount = messages.reduce((n, m) =>
@@ -477,10 +830,17 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
     // The agentic loop owns persistence + streaming for this turn; the plain
     // path below only runs for threads without a catalog (or when every MCP
     // server went away, so chat never blocks on MCP health).
-    if (stored.toolCatalog && mcp && mcp.hasReadyTools()) {
+    // A built-in-only catalog (web_search / preview_file, no MCP servers)
+    // still needs the tool loop — those tools run in-process, so MCP health
+    // is irrelevant to them.
+    const catBuiltinOnly = Boolean(
+      stored.toolCatalog && Array.isArray(stored.toolCatalog.keys) && stored.toolCatalog.keys.length &&
+      stored.toolCatalog.keys.every((k) => builtinTools.isBuiltinKey(k))
+    );
+    if (stored.toolCatalog && mcp && (mcp.hasReadyTools() || catBuiltinOnly)) {
       const catalog = stored.toolCatalog;
       const tools = catalog.mode === 'native'
-        ? mcp.getToolSchemas(catalog.keys).concat(builtinTools.builtinToolSchemas(catalog.keys))
+        ? (mcp.hasReadyTools() ? mcp.getToolSchemas(catalog.keys) : []).concat(builtinTools.builtinToolSchemas(catalog.keys))
         : undefined;
       let partial = '';
       let lastMetricsPush = 0;
@@ -496,6 +856,15 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
           // Recognize built-in tool calls (native keys AND prompted server/tool
           // blocks) so they never fall through to the "unknown tool" path.
           builtinResolver: (key, server, tool) => {
+            // Web first: isBuiltinKey/isBuiltinCall now cover BOTH built-ins,
+            // so the specific tool must be identified before the generic
+            // preview fallback would swallow it.
+            const isWeb = key === builtinTools.BUILTIN_WEB_KEY ||
+              (String(server || '').toLowerCase() === builtinTools.BUILTIN_SERVER_NAME &&
+                tool === builtinTools.BUILTIN_WEB_TOOL);
+            if (isWeb) {
+              return { server: builtinTools.BUILTIN_SERVER_NAME, tool: builtinTools.BUILTIN_WEB_TOOL };
+            }
             if (builtinTools.isBuiltinKey(key) || builtinTools.isBuiltinCall(server, tool)) {
               return { server: builtinTools.BUILTIN_SERVER_NAME, tool: builtinTools.BUILTIN_PREVIEW_TOOL };
             }
@@ -506,6 +875,34 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
             // window; the renderer opens it in the split-screen preview pane.
             execute: async (call) => {
               const start = Date.now();
+              if (call.tool === builtinTools.BUILTIN_WEB_TOOL) {
+                // Enforce the per-thread 🌐 toggle at execution time: a
+                // prompted-mode thread keeps its instruction lines after
+                // "off", so a stale call must be refused here, not served.
+                const t = threadStore.getThread(threadId);
+                const catKeys = t && t.toolCatalog && Array.isArray(t.toolCatalog.keys) ? t.toolCatalog.keys : [];
+                if (!catKeys.includes(builtinTools.BUILTIN_WEB_KEY)) {
+                  return {
+                    ok: false,
+                    result: '[Tool error] Web search is turned off for this conversation — the user can re-enable it with the 🌐 button.',
+                    truncated: false, durationMs: 0, error: 'web search off'
+                  };
+                }
+                const query = call.args && typeof call.args.query === 'string' ? call.args.query : '';
+                const maxResults = call.args && call.args.max_results != null ? Number(call.args.max_results) : undefined;
+                const res = await webSearch.search(query, { maxResults });
+                if (!res.ok) {
+                  return {
+                    ok: false,
+                    result: `[Tool error] Web search failed: ${res.error}`,
+                    truncated: false, durationMs: Date.now() - start, error: res.error
+                  };
+                }
+                return {
+                  ok: true, result: res.text, truncated: Boolean(res.truncated),
+                  durationMs: Date.now() - start, error: null
+                };
+              }
               if (call.tool !== builtinTools.BUILTIN_PREVIEW_TOOL) {
                 return { ok: false, result: `[Tool error] Unknown built-in tool "${call.server}.${call.tool}".`, truncated: false, durationMs: 0, error: 'unknown builtin' };
               }
@@ -569,6 +966,11 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
           send('chat:done', { messageId: null, text: partial, usage: null, metrics: snap, cancelled: true });
           return { text: partial, usage: null, metrics: snap, cancelled: true };
         }
+        // Server said the prompt exceeds the window: learn its real counter,
+        // compact for real, and hand the user an actionable error instead of a
+        // raw 400 (the retry ratchet must never resume).
+        const recovery = await recoverFromContextOverflow(threadId, err);
+        if (recovery) throw recovery;
         throw err;
       } finally {
         activeStreams.delete(threadId);
@@ -645,6 +1047,11 @@ function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
         send('chat:done', { messageId: null, text: partial, usage: null, metrics: snap, cancelled: true });
         return { text: partial, usage: null, metrics: snap, cancelled: true };
       }
+      // Server said the prompt exceeds the window: learn its real counter,
+      // compact for real, and hand the user an actionable error instead of a
+      // raw 400 (the retry ratchet must never resume).
+      const recovery = await recoverFromContextOverflow(threadId, err);
+      if (recovery) throw recovery;
       throw err; // renderer surfaces the error via the rejected invoke
     } finally {
       activeStreams.delete(threadId);

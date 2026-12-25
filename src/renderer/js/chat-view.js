@@ -20,6 +20,7 @@
     reasoning: '',      // thinking-model reasoning text (streaming only, never persisted)
     rafPending: false,
     liveEl: null,       // bubble content element receiving answer deltas
+    rowEl: null,        // the whole live row (removed on error so no stale typing bubble)
     reasoningEl: null,      // <details> block inside the live bubble
     reasoningTextEl: null,  // text container inside the reasoning block
     activityEl: null,       // live tool-activity container inside the bubble
@@ -340,6 +341,7 @@
     stream.activityEl = activity;
     stream.activityRows = new Map();
     stream.activityInfo = new Map();
+    stream.rowEl = row;
     scrollToBottom(true);
     return content;
   }
@@ -382,6 +384,11 @@
     stream.threadId = null;
     setStreamingUI(false);
     if (error) {
+      // Remove the optimistic live row (the "Pingly · typing" dots). Leaving
+      // it in place stranded a permanent typing bubble above every error.
+      if (stream.rowEl) {
+        try { stream.rowEl.remove(); } catch { /* already gone */ }
+      }
       const errEl = document.createElement('div');
       errEl.className = 'bubble error-bubble';
       errEl.textContent = `⚠ ${error}`;
@@ -395,6 +402,7 @@
       await reloadCurrent();
     }
     stream.liveEl = null;
+    stream.rowEl = null;
     stream.reasoningEl = null;
     stream.reasoningTextEl = null;
     stream.activityEl = null;

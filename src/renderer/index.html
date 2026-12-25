@@ -48,7 +48,9 @@
             <span id="chat-subtitle" class="muted"></span>
           </div>
           <div class="chat-header-actions">
-            <button id="btn-upgrade-tools" class="btn-icon" type="button" title="Add tools that became available after this conversation started (new MCP tools, the file preview tool)">🧰</button>
+            <button id="btn-compact" class="btn-icon" type="button" title="Compact this conversation — the oldest messages are summarized (or trimmed) so it fits the context window">🧹</button>
+            <button id="btn-web-search" class="btn-icon" type="button" title="Web search (Tavily) — toggle whether the model can look things up online in this conversation">🌐</button>
+            <button id="btn-upgrade-tools" class="btn-icon" type="button" title="Add tools that became available after this conversation started (new MCP tools, the file preview tool, web search)">🧰</button>
             <button id="btn-rename" class="btn-icon" type="button" title="Rename conversation">✎</button>
             <button id="btn-delete" class="btn-icon btn-icon-danger" type="button" title="Delete conversation">🗑</button>
           </div>
@@ -132,6 +134,15 @@
                 <input id="set-temperature" type="number" min="0" max="2" step="0.05">
                 <span class="field-error" id="err-temperature"></span>
               </div>
+            </div>
+            <div class="field">
+              <label for="set-auto-compact">When the context window fills</label>
+              <select id="set-auto-compact">
+                <option value="summarize">Summarize older messages (AI)</option>
+                <option value="trim">Trim oldest messages</option>
+                <option value="off">Block sending with an error</option>
+              </select>
+              <span class="field-hint">What happens when a message would push the conversation past the context window: the oldest turns are compacted automatically before sending (the 🧹 button does it manually anytime). Compacting rewrites this conversation's history prefix, so its next reply is processed once without cache.</span>
             </div>
             <div class="field">
               <label for="set-rep-penalty">Repetition penalty: <span id="set-rep-penalty-value">1.00</span></label>

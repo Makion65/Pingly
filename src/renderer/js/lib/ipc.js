@@ -51,6 +51,8 @@
     deleteThread: (id) => unwrap(api.threads.remove(id)),
     searchThreads: (query) => unwrap(api.threads.search(query)),
     upgradeThreadTools: (id) => unwrap(api.threads.upgradeTools(id)),
+    setWebSearch: (id, enabled) => unwrap(api.threads.setWebSearch(id, enabled)),
+    compactThread: (id, mode, force) => unwrap(api.threads.compact(id, mode, force)),
     onThreadsUpdated: (cb) => api.threads.onUpdated(cb),
     // messages (delete a turn / re-send a user turn)
     deleteMessage: (threadId, messageId) => unwrap(api.messages.remove(threadId, messageId)),

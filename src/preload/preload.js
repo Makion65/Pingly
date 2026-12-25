@@ -5,7 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const INVOKE_CHANNELS = new Set([
   'config:get', 'config:set',
-  'threads:list', 'threads:get', 'threads:create', 'threads:rename', 'threads:delete', 'threads:search', 'threads:upgradeTools',
+  'threads:list', 'threads:get', 'threads:create', 'threads:rename', 'threads:delete', 'threads:search', 'threads:upgradeTools', 'threads:setWebSearch', 'threads:compact',
   'messages:delete', 'messages:resend',
   'attachments:save', 'attachments:getDataUrl', 'attachments:setInclude',
   'dialog:pick', 'dialog:pickLauncher',
@@ -59,6 +59,13 @@ contextBridge.exposeInMainWorld('pingly', {
     search: (query) => invoke('threads:search', { query }),
     // Additively adds tools that became available after the thread was created.
     upgradeTools: (id) => invoke('threads:upgradeTools', { id }),
+    // Per-conversation web-search toggle (🌐): adds/removes the built-in
+    // web_search tool in this thread's frozen catalog.
+    setWebSearch: (id, enabled) => invoke('threads:setWebSearch', { id, enabled }),
+    // Drops/summarizes the oldest turns so the thread fits its context window.
+    // force=true is the bypass: compact with extra headroom even when the
+    // estimator says everything fits (the server's counter may disagree).
+    compact: (id, mode, force) => invoke('threads:compact', { id, mode, force }),
     onUpdated: (cb) => subscribe('onThreadsUpdated', cb)
   },
   messages: {

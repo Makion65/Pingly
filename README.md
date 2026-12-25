@@ -33,7 +33,20 @@ machine (or LAN), so conversations, files, and settings never leave your compute
 - Threads persist locally as JSON — restart the app and everything is where you left it.
 - Create, rename, search, switch, and delete threads from the sidebar.
 - Append-only history designed to keep the server's **prompt prefix cache** warm
-  (no mid-history edits on the wire).
+  (no mid-history edits on the wire) — with one documented exception: context
+  compaction, below.
+- **Context guard & compaction**: before every send, Pingly estimates the
+  request's actual wire size — the serialized messages, inlined attachments,
+  and the tool schemas the server counts too — and, when it would exceed the
+  model's context window, compacts the conversation instead of letting the
+  server reject it: the oldest turns are summarized by the model (or trimmed,
+  per Settings → "When the context window fills"), and a failed summarizer
+  falls back to trimming so your message still gets an answer. The estimate
+  calibrates itself against the server's own token counter: if a request is
+  still rejected, Pingly learns the server's true tokens-per-character ratio
+  for that conversation, compacts until it fits, and tells you to re-send.
+  The 🧹 button compacts on demand — and offers a force-bypass (extra
+  headroom) when its estimate says "fits" but the server keeps disagreeing.
 - **AI-polished titles**: threads get an instant local title from your first message,
   then an optional tiny LLM request refreshes it at conversation checkpoints. Manual
   renames lock a thread forever, and the feature can be turned off in Settings.
@@ -49,8 +62,15 @@ machine (or LAN), so conversations, files, and settings never leave your compute
   asks for confirmation, then prefills an `@modelcontextprotocol/server-filesystem`
   entry allowed on every drive found (`C:\`, `D:\`, …). Turning on the global
   "Enable MCP tool calling" toggle also shows a safety confirmation.
+- **Web search (🌐)**: the globe button next to 🧹 toggles web search per
+  conversation — the model can query [Tavily](https://tavily.com) and cite URLs
+  instead of guessing. It needs a free Tavily API key saved in
+  `data/tavily-key.txt` (gitignored — the key never leaves your machine). New
+  conversations get web search automatically when the key exists; existing
+  ones pick it up with 🌐 or 🧰.
 - Note: a conversation's tool list is frozen when it is created — after changing MCP
-  settings, **start a new conversation** for the model to see the new tools.
+  settings, **start a new conversation**, or click **🧰** to add the new tools to
+  the open one without losing its history.
 - Tool servers are managed in the main process with connection health reporting, and
   a headless fixture server is included for testing: `npm run mcp:test`.
 

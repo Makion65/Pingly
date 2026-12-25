@@ -16,10 +16,12 @@ const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const INDEX_FILE = path.join(DATA_DIR, 'index.json');
 const THREADS_DIR = path.join(DATA_DIR, 'threads');
 const ATTACHMENTS_DIR = path.join(DATA_DIR, 'attachments');
+// Tavily web-search API key (data/ is gitignored — the key never ships).
+const TAVILY_KEY_FILE = path.join(DATA_DIR, 'tavily-key.txt');
 
 function ensureDataDirs() {
   fs.mkdirSync(THREADS_DIR, { recursive: true });
   fs.mkdirSync(ATTACHMENTS_DIR, { recursive: true });
 }
 
-module.exports = { DATA_DIR, CONFIG_FILE, INDEX_FILE, THREADS_DIR, ATTACHMENTS_DIR, ensureDataDirs };
+module.exports = { DATA_DIR, CONFIG_FILE, INDEX_FILE, THREADS_DIR, ATTACHMENTS_DIR, TAVILY_KEY_FILE, ensureDataDirs };

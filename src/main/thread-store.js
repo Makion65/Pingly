@@ -3,7 +3,9 @@
 //   data/index.json           -> lightweight list of {id,title,createdAt,updatedAt}
 //   data/threads/<id>.json    -> full thread: system-prompt snapshot + append-only messages
 // All writes are atomic. Message history is never rewritten or reformatted once
-// stored (prefix-cache safety per guidelines).
+// stored (prefix-cache safety per guidelines) — the single sanctioned exception
+// is context compaction (applyCompaction below), driven by the pre-send
+// context guard or the explicit 🧹 button, never silently.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -128,6 +130,38 @@ function applyThreadUpgrade(id, patch) {
   return thread;
 }
 
+// Context compaction (ipc.js compactConversation): the ONE sanctioned rewrite
+// of stored history — triggered only by the pre-send context guard or the
+// explicit 🧹 action, never on a timer. The oldest whole turns are replaced
+// by a note (optionally with an AI summary) in the system prompt; the kept
+// tail is untouched, so replayed tool calls stay valid. `updatedAt` is left
+// alone here — in the automatic flow the very next appendMessage re-stamps
+// it, and a manual compaction shouldn't reshuffle the sidebar either.
+function applyCompaction(id, patch) {
+  assertThreadId(id);
+  if (!patch || !Array.isArray(patch.messages)) throw new Error('Invalid compaction patch');
+  const thread = getThread(id);
+  if (!thread) throw new Error('Thread not found');
+  thread.messages = patch.messages;
+  if (typeof patch.systemPrompt === 'string') thread.systemPrompt = patch.systemPrompt;
+  if (typeof patch.systemPromptBase === 'string') thread.systemPromptBase = patch.systemPromptBase;
+  // Only touch the summary when the caller explicitly carries one — a
+  // calibration-only patch (tokenRatio) must not wipe an existing summary.
+  if (patch.compactionSummary !== undefined) {
+    thread.compactionSummary = typeof patch.compactionSummary === 'string' && patch.compactionSummary.trim()
+      ? patch.compactionSummary.trim()
+      : null;
+  }
+  // Per-thread tokens-per-char ratio learned from the server's own true
+  // prompt counts (context-guard.parseContextOverflow / ipc.js recovery).
+  // null = no calibration yet; estimators fall back to the default ratio.
+  if (patch.tokenRatio !== undefined) {
+    thread.tokenRatio = Number(patch.tokenRatio) > 0 ? Number(patch.tokenRatio) : null;
+  }
+  persistThread(thread);
+  return thread;
+}
+
 function deleteThread(id) {
   assertThreadId(id);
   const file = threadFile(id);
@@ -202,5 +236,5 @@ function searchThreads(query) {
 
 module.exports = {
   assertThreadId, threadFile, getThread, listThreads, createThread,
-  renameThread, setAutoTitle, applyThreadUpgrade, deleteThread, appendMessage, updateMessage, truncateAfterMessage, searchThreads, deriveTitle
+  renameThread, setAutoTitle, applyThreadUpgrade, applyCompaction, deleteThread, appendMessage, updateMessage, truncateAfterMessage, searchThreads, deriveTitle
 };

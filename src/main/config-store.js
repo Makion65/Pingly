@@ -18,6 +18,7 @@ const DEFAULT_CONFIG = Object.freeze({
   launcherPath: '',            // path to run-gemma4-ud-q4_k_m.bat (never hardcoded)
   autoStartServer: false,
   autoTitle: true, // AI-polish conversation titles at turn checkpoints (Settings toggle); manual renames lock a thread against this.
+  autoCompact: 'summarize', // pre-send context guard when a turn would exceed the context window: 'summarize' (AI recap of the dropped turns; falls back to trim) | 'trim' (drop the oldest turns) | 'off' (error instead of compacting)
   attachmentRetention: 'always', // 'always' | '7d' | '30d'
   theme: 'aurora', // UI color palette: aurora | crystal | champagne | sea-glass | rose-quartz | sunset | borealis (see renderer/styles/theme.css)
   modelProfiles: [],           // [{ id, name, launcherPath, model, settings? }] — sidebar model switcher.
@@ -227,6 +228,12 @@ function setConfig(patch) {
   }
   if (patch.autoTitle !== undefined) {
     next.autoTitle = Boolean(patch.autoTitle);
+  }
+  if (patch.autoCompact !== undefined) {
+    if (!['summarize', 'trim', 'off'].includes(patch.autoCompact)) {
+      throw new Error('autoCompact must be one of: summarize, trim, off');
+    }
+    next.autoCompact = patch.autoCompact;
   }
   if (patch.attachmentRetention !== undefined) {
     if (!['always', '7d', '30d'].includes(patch.attachmentRetention)) throw new Error('attachmentRetention must be always, 7d, or 30d');

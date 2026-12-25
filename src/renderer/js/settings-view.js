@@ -59,6 +59,7 @@
     els.autostart.checked = Boolean(cfg.autoStartServer);
     els.autoTitle.checked = cfg.autoTitle !== false;
     els.retention.value = cfg.attachmentRetention || 'always';
+    els.autoCompact.value = cfg.autoCompact || 'summarize';
     for (const k of ['baseUrl', 'model', 'contextLimit', 'temperature', 'systemPrompt', 'profileName']) setError(k, '');
   }
 
@@ -119,6 +120,7 @@
         launcherPath: els.launcherPath.value.trim(),
         autoStartServer: els.autostart.checked,
         autoTitle: els.autoTitle.checked,
+        autoCompact: els.autoCompact.value,
         attachmentRetention: els.retention.value
       });
       window.PinglyUi.toast('Settings saved');
@@ -668,6 +670,7 @@
     els.launcherPath = $('set-launcher-path');
     els.autostart = $('set-autostart');
     els.autoTitle = $('set-auto-title');
+    els.autoCompact = $('set-auto-compact');
     els.retention = $('set-retention');
     els.serverMsg = $('server-action-msg');
     els.btnConnect = $('btn-connect');

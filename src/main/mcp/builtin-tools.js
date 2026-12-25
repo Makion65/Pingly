@@ -1,8 +1,9 @@
 'use strict';
 // Built-in (in-process) tools the assistant can call alongside MCP server
 // tools. Unlike MCP tools these run inside the main process — no server, no
-// stdio child. Currently one tool: preview_file, which opens a text file from
-// the user's disk in the app's split-screen preview pane.
+// stdio child. Two tools: preview_file (opens a text file from the user's
+// disk in the app's split-screen preview pane) and web_search (a Tavily
+// HTTPS lookup; the key file is wired in by ipc.js — see web-search.js).
 //
 // Pure module (no Electron imports), like the rest of src/main/mcp/: file
 // validation + reading happens here; the caller (ipc.js) owns pushing the
@@ -14,6 +15,8 @@ const BUILTIN_SERVER_NAME = 'pingly';
 const BUILTIN_PREVIEW_TOOL = 'preview_file';
 // Matches the <server>__<tool> namespacing McpManager uses on the wire.
 const BUILTIN_PREVIEW_KEY = `${BUILTIN_SERVER_NAME}__${BUILTIN_PREVIEW_TOOL}`;
+const BUILTIN_WEB_TOOL = 'web_search';
+const BUILTIN_WEB_KEY = `${BUILTIN_SERVER_NAME}__${BUILTIN_WEB_TOOL}`;
 const MAX_PREVIEW_BYTES = 2 * 1024 * 1024; // the pane is for text, not binaries
 
 // File extension -> preview language, using the same keys the renderer's
@@ -50,41 +53,89 @@ const PREVIEW_TOOL_DEF = {
   }
 };
 
+const WEB_TOOL_DEF = {
+  name: BUILTIN_WEB_TOOL,
+  description:
+    'Search the live web (Tavily) and return the direct answer plus results with ' +
+    'titles, URLs, and text snippets. Use this whenever the user asks about current ' +
+    'events, prices, documentation, release notes, or any fact you are not fully ' +
+    'sure about, instead of guessing from training data. Cite the URLs you ' +
+    'actually used in your reply.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      query: {
+        type: 'string',
+        description: 'The web search query, e.g. "gemma 3 context window length"'
+      },
+      max_results: {
+        type: 'integer',
+        description: 'Optional: how many results to return (1-10, default 5)'
+      }
+    },
+    required: ['query']
+  }
+};
+
 /** Namespaced-key predicate (native mode / prompted replay keys). */
 function isBuiltinKey(key) {
-  return key === BUILTIN_PREVIEW_KEY;
+  return key === BUILTIN_PREVIEW_KEY || key === BUILTIN_WEB_KEY;
 }
 
 /** Server+tool-name predicate (prompted mode blocks). */
 function isBuiltinCall(serverName, toolName) {
   return String(serverName || '').toLowerCase() === BUILTIN_SERVER_NAME &&
-    toolName === BUILTIN_PREVIEW_TOOL;
+    (toolName === BUILTIN_PREVIEW_TOOL || toolName === BUILTIN_WEB_TOOL);
 }
 
-/** OpenAI-style schemas for the built-in tools whose keys are in the catalog. */
+/** OpenAI-style schemas for the built-in tools whose keys are in the catalog.
+ *  No keys array = every built-in. The web_search schema is only emitted when
+ *  its key is in the catalog (or "all"), so threads without web search never
+ *  pay for its schema. */
 function builtinToolSchemas(keys) {
   const wanted = Array.isArray(keys) && keys.length ? new Set(keys) : null;
-  if (wanted && !wanted.has(BUILTIN_PREVIEW_KEY)) return [];
-  return [{
-    type: 'function',
-    function: {
-      name: BUILTIN_PREVIEW_KEY,
-      description: PREVIEW_TOOL_DEF.description,
-      parameters: PREVIEW_TOOL_DEF.inputSchema
-    }
-  }];
+  const out = [];
+  if (!wanted || wanted.has(BUILTIN_PREVIEW_KEY)) {
+    out.push({
+      type: 'function',
+      function: {
+        name: BUILTIN_PREVIEW_KEY,
+        description: PREVIEW_TOOL_DEF.description,
+        parameters: PREVIEW_TOOL_DEF.inputSchema
+      }
+    });
+  }
+  if (!wanted || wanted.has(BUILTIN_WEB_KEY)) {
+    out.push({
+      type: 'function',
+      function: {
+        name: BUILTIN_WEB_KEY,
+        description: WEB_TOOL_DEF.description,
+        parameters: WEB_TOOL_DEF.inputSchema
+      }
+    });
+  }
+  return out;
 }
 
 /** Prompted-mode catalog lines for the built-ins (same shape as McpManager's
- *  server list, so they can simply be appended to buildCatalogText()). */
-function builtinCatalogText() {
+ *  server list, so they can simply be appended to buildCatalogText()).
+ *  opts.web adds the web_search line (only for threads that have the tool). */
+function builtinCatalogText(opts) {
   const params = Object.entries(PREVIEW_TOOL_DEF.inputSchema.properties)
     .map(([k, v]) => `${k}: ${v.type}`)
     .join(', ');
-  return [
+  const lines = [
     `- ${BUILTIN_SERVER_NAME}`,
     `  - ${PREVIEW_TOOL_DEF.name}(${params}) — open a file from the user's disk in the app's preview pane`
-  ].join('\n');
+  ];
+  if (opts && opts.web) {
+    const wparams = Object.entries(WEB_TOOL_DEF.inputSchema.properties)
+      .map(([k, v]) => `${k}: ${v.type}`)
+      .join(', ');
+    lines.push(`  - ${WEB_TOOL_DEF.name}(${wparams}) — search the live web and return answers, titles, URLs, and snippets`);
+  }
+  return lines.join('\n');
 }
 
 function langForPath(filePath) {
@@ -117,6 +168,8 @@ module.exports = {
   BUILTIN_SERVER_NAME,
   BUILTIN_PREVIEW_TOOL,
   BUILTIN_PREVIEW_KEY,
+  BUILTIN_WEB_TOOL,
+  BUILTIN_WEB_KEY,
   MAX_PREVIEW_BYTES,
   isBuiltinKey,
   isBuiltinCall,
