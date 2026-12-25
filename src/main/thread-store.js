@@ -176,6 +176,18 @@ function appendMessage(id, message) {
   if (!thread) throw new Error('Thread not found');
   thread.messages.push(message);
   thread.updatedAt = Date.now();
+  // Lifetime user-turn counter for auto-title checkpoints (auto-title.js).
+  // Compaction deletes messages, and a survivor-count schedule would rewind
+  // (turn 3 fires again after a mid-conversation compact) and over-polish
+  // titles. applyCompaction never touches this field; legacy threads are
+  // seeded from the surviving count on their first counted turn;
+  // truncateAfterMessage does not roll it back (a rhythm counter, not an
+  // accounting one).
+  if (message && message.role === 'user') {
+    const surviving = thread.messages.filter((m) => m.role === 'user').length; // includes the one just pushed
+    const seeded = Number.isInteger(thread.userTurns) && thread.userTurns > 0 ? thread.userTurns : surviving - 1;
+    thread.userTurns = seeded + 1;
+  }
   // Auto-title from the first user message (rule-based, local; never a side API
   // request that would evict parked conversation cache slots).
   if (thread.messages.filter((m) => m.role === 'user').length === 1 && thread.title === 'New conversation') {

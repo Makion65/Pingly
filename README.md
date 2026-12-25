@@ -48,8 +48,12 @@ machine (or LAN), so conversations, files, and settings never leave your compute
   The 🧹 button compacts on demand — and offers a force-bypass (extra
   headroom) when its estimate says "fits" but the server keeps disagreeing.
 - **AI-polished titles**: threads get an instant local title from your first message,
-  then an optional tiny LLM request refreshes it at conversation checkpoints. Manual
-  renames lock a thread forever, and the feature can be turned off in Settings.
+  then an optional tiny LLM request refreshes it at conversation checkpoints (turn 3,
+  then every 5). Refreshes are anchored to the conversation's origin — after a
+  compaction the title prompt still sees the current title plus a summary of the
+  compacted history, so names don't drift to whatever the recent turns happen to be
+  about. Manual renames lock a thread forever, and the feature can be turned off in
+  Settings.
 
 ### Tool use (MCP)
 - Connect any [Model Context Protocol](https://modelcontextprotocol.io) server from

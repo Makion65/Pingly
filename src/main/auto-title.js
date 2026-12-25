@@ -5,7 +5,14 @@
 //  - The first user message already gets an instant, rule-based local title
 //    (thread-store.deriveTitle). This module POLISHES the title with a tiny
 //    LLM request at conversation checkpoints: after turn 3, then every 5
-//    turns (8, 13, 18, ...).
+//    turns (8, 13, 18, ...). Checkpoints count LIFETIME user turns
+//    (thread.userTurns, incremented in thread-store.appendMessage) — a
+//    survivor-message count would rewind after compaction and over-polish.
+//  - Polish is ANCHORED to the conversation's origin: the prompt carries the
+//    current title plus the compaction summary (when one exists), and the
+//    model re-titles only when the topic has clearly moved on — compaction
+//    deletes the early messages, and without this the name drifts to
+//    whatever the recent tail happens to be about.
 //  - Never touches the active stream: it is scheduled only after chat:done
 //    and fires once the thread has been idle for DEBOUNCE_MS. Any new turn
 //    (chat:send / chat:cancel) cancels the pending or in-flight job.
@@ -27,6 +34,7 @@ const FIRST_CHECKPOINT = 3;      // first AI polish after the 3rd user turn
 const CHECKPOINT_STEP = 5;       // then at 8, 13, 18, ...
 const TRANSCRIPT_MESSAGES = 6;   // recent turns condensed into the prompt
 const TRANSCRIPT_MSG_CHARS = 400;
+const SUMMARY_CHARS = 1200;      // compaction summary context in the title prompt
 const MAX_TITLE_CHARS = 60;
 
 const TITLE_SYSTEM_PROMPT =
@@ -74,6 +82,25 @@ function buildTranscript(thread) {
   ).join('\n');
 }
 
+// The title prompt is anchored to the conversation's origin, not just its
+// tail: compaction drops the earliest messages, so without the current title
+// and the compaction summary a polish after one would rename the thread to
+// whatever the recent turns are about. The model keeps the current title
+// unless the conversation has clearly moved on to a different topic.
+function buildTitlePrompt(thread) {
+  const parts = ['Write a short title for the conversation below.'];
+  const title = String((thread && thread.title) || '').trim();
+  if (title && title !== 'New conversation') {
+    parts.push(`Current title: "${title}". Keep it unless the conversation has clearly moved on to a different topic.`);
+  }
+  const summary = String((thread && thread.compactionSummary) || '').trim();
+  if (summary) {
+    parts.push(`The earliest messages were compacted away. Summary of that earlier part:\n${summary.replace(/\s+/g, ' ').slice(0, SUMMARY_CHARS)}`);
+  }
+  parts.push(`Recent messages:\n${buildTranscript(thread)}`);
+  return parts.join('\n\n');
+}
+
 function cancel(threadId) {
   const timer = timers.get(threadId);
   if (timer) { clearTimeout(timer); timers.delete(threadId); }
@@ -101,10 +128,15 @@ async function run(threadId) {
     if (config.autoTitle === false) return;
     const thread = threadStore.getThread(threadId);
     if (!thread || thread.titleLocked) return;
-    const userTurns = (thread.messages || []).filter((m) => m.role === 'user').length;
+    // Lifetime counter (thread.userTurns) — see the header note: compaction
+    // deletes messages, and a survivor count rewinds the checkpoint schedule.
+    // Legacy threads fall back to the survivor count until their first
+    // appendMessage seeds the counter.
+    const userTurns = Number.isInteger(thread.userTurns) && thread.userTurns > 0
+      ? thread.userTurns
+      : (thread.messages || []).filter((m) => m.role === 'user').length;
     if (!isCheckpoint(userTurns)) return;
-    const transcript = buildTranscript(thread);
-    if (!transcript) return;
+    if (!buildTranscript(thread)) return; // nothing to name
 
     controller = new AbortController();
     inflight.set(threadId, controller);
@@ -112,7 +144,7 @@ async function run(threadId) {
       config: { ...config, temperature: 0, maxTokens: 32, thinkingMode: 'off' },
       messages: [
         { role: 'system', content: TITLE_SYSTEM_PROMPT },
-        { role: 'user', content: `Write a short title for the conversation below.\n\n${transcript}` }
+        { role: 'user', content: buildTitlePrompt(thread) }
       ],
       signal: controller.signal,
       onDelta: () => {} // the resolved text is all we need; no streaming UI here
@@ -132,4 +164,4 @@ async function run(threadId) {
   }
 }
 
-module.exports = { init, schedule, cancel, isCheckpoint, cleanTitle };
+module.exports = { init, schedule, cancel, isCheckpoint, cleanTitle, buildTitlePrompt };
