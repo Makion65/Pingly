@@ -244,6 +244,8 @@
   let mcpDraft = { enabled: false, servers: [] };
   let mcpStatus = [];          // latest listStatus() rows from main
   let mcpEditingId = null;     // server id being edited, or null (adding)
+  // Cline-style per-tool selection: which servers have their tool panel open.
+  const mcpToolsOpen = new Set();
 
   function newServerId() {
     return `srv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -253,6 +255,35 @@
     if (!els.mcpMsg) return;
     els.mcpMsg.textContent = message || '';
     els.mcpMsg.style.color = isError ? '#fb7185' : '';
+  }
+
+  // ---------------- Per-tool approval (Cline-style) ----------------
+  // approvedTools === null means "allow all" (tools the server adds later are
+  // allowed automatically); an array is the explicit allowlist. Toggling a
+  // checkbox converts between the two forms; changes apply on "Save MCP
+  // settings", which reconnects the server with the new filter.
+  function liveToolsFor(serverId) {
+    const live = (mcpStatus || []).find((s) => s.id === serverId);
+    return live && live.status === 'ready' && Array.isArray(live.tools) ? live.tools : [];
+  }
+
+  function toolAllowed(srv, toolName) {
+    return Array.isArray(srv.approvedTools) ? srv.approvedTools.includes(toolName) : true;
+  }
+
+  function setToolAllowed(srv, toolName, allowed) {
+    const names = liveToolsFor(srv.id).map((t) => t.name);
+    if (allowed) {
+      if (!Array.isArray(srv.approvedTools)) return; // already allow-all
+      const next = new Set(srv.approvedTools);
+      next.add(toolName);
+      // Checking the last remaining tool goes back to allow-all form.
+      srv.approvedTools = names.length > 0 && names.every((n) => next.has(n)) ? null : [...next];
+    } else {
+      const current = Array.isArray(srv.approvedTools) ? new Set(srv.approvedTools) : new Set(names);
+      current.delete(toolName);
+      srv.approvedTools = [...current];
+    }
   }
 
   function linesToKv(text) {
@@ -362,8 +393,82 @@
         renderMcpSection();
       });
 
-      row.append(dot, name, meta, toggle, testBtn, editBtn, delBtn);
-      list.appendChild(row);
+      const tools = liveToolsFor(srv.id);
+      const toolsBtn = document.createElement('button');
+      toolsBtn.type = 'button';
+      toolsBtn.className = 'btn-secondary';
+      toolsBtn.textContent = mcpToolsOpen.has(srv.id) ? 'Hide tools' : `Tools${tools.length ? ` (${tools.length})` : ''}`;
+      toolsBtn.title = 'Choose which of this server\'s tools the model may use';
+      toolsBtn.addEventListener('click', () => {
+        if (mcpToolsOpen.has(srv.id)) mcpToolsOpen.delete(srv.id);
+        else mcpToolsOpen.add(srv.id);
+        renderMcpSection();
+      });
+
+      row.append(dot, name, meta, toggle, toolsBtn, testBtn, editBtn, delBtn);
+
+      const block = document.createElement('div');
+      block.className = 'mcp-server-block';
+      block.appendChild(row);
+
+      if (mcpToolsOpen.has(srv.id)) {
+        const panel = document.createElement('div');
+        panel.className = 'mcp-tool-panel';
+        if (tools.length === 0) {
+          const hint = document.createElement('div');
+          hint.className = 'mcp-tool-hint';
+          hint.textContent = status === 'ready'
+            ? 'This server reports no tools.'
+            : 'The tool list appears here once the server is connected — press "Save MCP settings" to (re)connect it, then reopen this panel.';
+          panel.appendChild(hint);
+        } else {
+          const head = document.createElement('div');
+          head.className = 'mcp-tool-head';
+          const allowedCount = tools.filter((t) => toolAllowed(srv, t.name)).length;
+          const summary = document.createElement('span');
+          summary.textContent = Array.isArray(srv.approvedTools)
+            ? `${allowedCount} of ${tools.length} tools allowed`
+            : 'All tools allowed';
+          const allBtn = document.createElement('button');
+          allBtn.type = 'button';
+          allBtn.className = 'btn-secondary';
+          allBtn.textContent = 'Allow all';
+          allBtn.title = 'Allow every tool, including ones the server adds later';
+          allBtn.addEventListener('click', () => { srv.approvedTools = null; renderMcpSection(); });
+          const noneBtn = document.createElement('button');
+          noneBtn.type = 'button';
+          noneBtn.className = 'btn-secondary';
+          noneBtn.textContent = 'Allow none';
+          noneBtn.title = 'Block every tool from this server until you allow some';
+          noneBtn.addEventListener('click', () => { srv.approvedTools = []; renderMcpSection(); });
+          head.append(summary, allBtn, noneBtn);
+          panel.appendChild(head);
+          for (const t of tools) {
+            const label = document.createElement('label');
+            label.className = 'mcp-tool-item';
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = toolAllowed(srv, t.name);
+            cb.addEventListener('change', () => { setToolAllowed(srv, t.name, cb.checked); renderMcpSection(); });
+            const nm = document.createElement('span');
+            nm.className = 'mcp-tool-name';
+            nm.textContent = t.name;
+            const desc = document.createElement('span');
+            desc.className = 'mcp-tool-desc';
+            desc.textContent = String(t.description || '').split('\n')[0].slice(0, 110);
+            desc.title = t.description || '';
+            label.append(cb, nm, desc);
+            panel.appendChild(label);
+          }
+          const note = document.createElement('div');
+          note.className = 'mcp-tool-hint';
+          note.textContent = 'Selection applies when you press "Save MCP settings".';
+          panel.appendChild(note);
+        }
+        block.appendChild(panel);
+      }
+
+      list.appendChild(block);
     });
   }
 

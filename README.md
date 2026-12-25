@@ -43,7 +43,8 @@ machine (or LAN), so conversations, files, and settings never leave your compute
   **Settings → MCP** — both **stdio** (local command) and **streamable-HTTP**
   transports, up to 20 servers.
 - Tools are namespaced per server (`server__tool`) and the model can call them in a
-  multi-step loop; you can approve all tools or pick specific ones per server.
+  multi-step loop. Click **Tools** on any connected server to pick exactly which tools
+  it may use (per-tool checkboxes, like Cline) — or leave it on *all tools allowed*.
 - Tool servers are managed in the main process with connection health reporting, and
   a headless fixture server is included for testing: `npm run mcp:test`.
 

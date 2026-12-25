@@ -245,6 +245,7 @@
                 <input id="mcp-ed-command" type="text" spellcheck="false" placeholder="e.g. npx">
                 <label for="mcp-ed-args">Arguments (one per line)</label>
                 <textarea id="mcp-ed-args" rows="3" spellcheck="false" placeholder="-y&#10;@modelcontextprotocol/server-filesystem&#10;C:\some\allowed\dir"></textarea>
+                <div class="field-hint">Arguments are passed to the server exactly as typed — which folders or resources it can reach is decided by the server itself. For example, @modelcontextprotocol/server-filesystem only exposes the directories listed here, so pass a broader path (like C:\Users\you) if you want wider access.</div>
                 <label for="mcp-ed-cwd">Working directory (optional)</label>
                 <input id="mcp-ed-cwd" type="text" spellcheck="false" placeholder="Defaults to the app's directory">
                 <label for="mcp-ed-env">Environment variables (KEY=VALUE per line, optional)</label>
