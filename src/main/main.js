@@ -9,6 +9,7 @@ const { pruneAttachments } = require('./attachment-store');
 const { ServerMonitor } = require('./server-monitor');
 const { ProcessManager } = require('./process-manager');
 const { registerIpc } = require('./ipc');
+const { McpManager } = require('./mcp/mcp-manager');
 const dlog = require('./debug-log');
 
 // Diagnostics: capture crashes / unhandled rejections into debug.log.
@@ -29,6 +30,7 @@ if (!gotLock) {
   let mainWindow = null;
   let monitor = null;
   let processManager = null;
+  let mcp = null;
 
   function broadcast(channel, payload) {
     for (const win of BrowserWindow.getAllWindows()) {
@@ -54,7 +56,13 @@ if (!gotLock) {
     monitor = new ServerMonitor(getConfig);
     monitor.onChange = (state) => { dlog('monitor', 'onChange -> ' + JSON.stringify(state)); broadcast('server:state', state); };
     processManager = new ProcessManager({ getConfig, setConfig, monitor });
-    registerIpc({ monitor, processManager, getConfig });
+    // MCP server manager: connects configured stdio/HTTP servers, exposes the
+    // tool registry to ipc.js, and pushes live status to the renderer.
+    mcp = new McpManager({
+      getConfig,
+      onChange: (status) => broadcast('mcp:state', status)
+    });
+    registerIpc({ monitor, processManager, getConfig, mcp, broadcast });
 
     mainWindow = new BrowserWindow({
       width: 1280,
@@ -106,6 +114,10 @@ if (!gotLock) {
 
     monitor.start();
 
+    // Connect configured MCP servers in the background — a broken server must
+    // never block the window or plain chat (each connect is caught in init()).
+    mcp.init().catch((err) => dlog('mcp', 'init failed:', err));
+
     // Optional auto-start: only when the server is NOT already reachable.
     if (cfg.autoStartServer) {
       setTimeout(() => {
@@ -141,6 +153,7 @@ if (!gotLock) {
   });
 
   app.on('before-quit', () => {
+    try { if (mcp) mcp.shutdownAll(); } catch (err) { console.error('[main] mcp.shutdownAll:', err.message); }
     try { if (processManager) processManager.killManagedOnExit(); } catch (err) { console.error('[main] killManagedOnExit:', err.message); }
     try { if (monitor) monitor.stop(); } catch { /* ignore */ }
   });

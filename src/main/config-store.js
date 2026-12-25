@@ -17,10 +17,13 @@ const DEFAULT_CONFIG = Object.freeze({
   systemPrompt: 'You are a helpful, precise assistant.',
   launcherPath: '',            // path to run-gemma4-ud-q4_k_m.bat (never hardcoded)
   autoStartServer: false,
+  autoTitle: true, // AI-polish conversation titles at turn checkpoints (Settings toggle); manual renames lock a thread against this.
   attachmentRetention: 'always', // 'always' | '7d' | '30d'
+  theme: 'aurora', // UI color palette: aurora | crystal | champagne | sea-glass | rose-quartz | sunset | borealis (see renderer/styles/theme.css)
   modelProfiles: [],           // [{ id, name, launcherPath, model, settings? }] — sidebar model switcher.
                                // `settings` is an optional full snapshot (baseUrl/apiKey/generation
                                // options) applied to the live config when the profile is switched to.
+  mcp: { enabled: false, servers: [] }, // MCP servers (Settings -> MCP). `approvedTools === null` = all allowed.
   activeProfileId: null
 });
 
@@ -29,6 +32,59 @@ function normalizeActive(cfg) {
   if (cfg.activeProfileId && cfg.modelProfiles.some((p) => p.id === cfg.activeProfileId)) return;
   // Auto-activate when there is exactly one profile; otherwise nothing is active.
   cfg.activeProfileId = cfg.modelProfiles.length === 1 ? cfg.modelProfiles[0].id : null;
+}
+
+// ---- MCP server config normalization -------------------------------------
+// Config is user-editable via Settings; every entry is re-validated on read
+// (lenient: invalid entries are skipped) and on write (strict: throws).
+
+function cleanStringMap(v) {
+  const out = {};
+  if (!v || typeof v !== 'object') return out;
+  for (const [k, val] of Object.entries(v).slice(0, 50)) {
+    if (typeof k === 'string' && k && typeof val === 'string') out[k.slice(0, 200)] = val.slice(0, 4000);
+  }
+  return out;
+}
+
+function cleanMcpServer(s, usedIds) {
+  if (!s || typeof s !== 'object') throw new Error('Invalid MCP server entry');
+  let id = (typeof s.id === 'string' && s.id.length > 0 && s.id.length <= 64 && !usedIds.has(s.id)) ? s.id : crypto.randomUUID();
+  const name = typeof s.name === 'string' ? s.name.trim().slice(0, 60) : '';
+  if (!name) throw new Error('MCP server name must be 1–60 characters');
+  const transport = s.transport === 'http' ? 'http' : 'stdio';
+  const command = transport === 'stdio'
+    ? (typeof s.command === 'string' ? stripPathQuotes(s.command).trim().slice(0, 1000) : '')
+    : '';
+  if (transport === 'stdio' && !command) throw new Error('MCP server command is required for stdio transport');
+  const args = Array.isArray(s.args) ? s.args.slice(0, 100).map((a) => String(a).slice(0, 2000)) : [];
+  const env = cleanStringMap(s.env);
+  const cwd = transport === 'stdio' && typeof s.cwd === 'string' ? stripPathQuotes(s.cwd).trim().slice(0, 1000) : '';
+  const url = transport === 'http' && typeof s.url === 'string' ? s.url.trim().slice(0, 2000) : '';
+  if (transport === 'http' && !isHttpUrl(url)) throw new Error('MCP server URL must be a valid http(s) URL');
+  const headers = cleanStringMap(s.headers);
+  const enabled = s.enabled !== false;
+  let approvedTools = null;
+  if (Array.isArray(s.approvedTools)) {
+    approvedTools = [...new Set(s.approvedTools.filter((t) => typeof t === 'string' && t).map((t) => t.slice(0, 120)))];
+  }
+  usedIds.add(id);
+  return { id, name, transport, command, args, env, cwd, url, headers, enabled, approvedTools };
+}
+
+// Lenient normalizer for reads: builds a fresh structure (never mutates the
+// input, so the frozen DEFAULT_CONFIG keeps its own pristine copy) and skips
+// entries that fail validation instead of throwing.
+function normalizeMcp(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const enabled = src.enabled === true;
+  const servers = Array.isArray(src.servers) ? src.servers.slice(0, 20) : [];
+  const usedIds = new Set();
+  const cleaned = [];
+  for (const s of servers) {
+    try { cleaned.push(cleanMcpServer(s, usedIds)); } catch { /* skip invalid entries on read */ }
+  }
+  return { enabled, servers: cleaned };
 }
 
 // Users sometimes paste Windows paths wrapped in quotes ("C:\a\b.bat").
@@ -105,6 +161,7 @@ function getConfig() {
     merged.modelProfiles = [{ id: crypto.randomUUID(), name: 'Default model', launcherPath: merged.launcherPath, model: merged.model }];
   }
   normalizeActive(merged);
+  merged.mcp = normalizeMcp(merged.mcp);
   return merged;
 }
 
@@ -168,9 +225,17 @@ function setConfig(patch) {
   if (patch.autoStartServer !== undefined) {
     next.autoStartServer = Boolean(patch.autoStartServer);
   }
+  if (patch.autoTitle !== undefined) {
+    next.autoTitle = Boolean(patch.autoTitle);
+  }
   if (patch.attachmentRetention !== undefined) {
     if (!['always', '7d', '30d'].includes(patch.attachmentRetention)) throw new Error('attachmentRetention must be always, 7d, or 30d');
     next.attachmentRetention = patch.attachmentRetention;
+  }
+  if (patch.theme !== undefined) {
+    const validThemes = ['aurora', 'crystal', 'champagne', 'sea-glass', 'rose-quartz', 'sunset', 'borealis'];
+    if (!validThemes.includes(patch.theme)) throw new Error('theme must be one of: ' + validThemes.join(', '));
+    next.theme = patch.theme;
   }
   // Model profiles (sidebar switcher). Direct array replacement is validated
   // entry-by-entry; `profileName` is the Settings-form sugar that creates or
@@ -235,6 +300,19 @@ function setConfig(patch) {
         if (snap) prof.settings = snap;
       }
     }
+  }
+  // MCP servers (Settings -> MCP). Strict on write: every entry must validate
+  // or the whole patch is rejected. The manager reconciles live connections
+  // from this saved config via syncWithConfig().
+  if (patch.mcp !== undefined) {
+    if (!patch.mcp || typeof patch.mcp !== 'object') throw new Error('Invalid mcp config');
+    const servers = Array.isArray(patch.mcp.servers) ? patch.mcp.servers : [];
+    if (servers.length > 20) throw new Error('At most 20 MCP servers');
+    const usedIds = new Set();
+    next.mcp = {
+      enabled: patch.mcp.enabled === true,
+      servers: servers.map((s) => cleanMcpServer(s, usedIds))
+    };
   }
   writeJsonAtomic(CONFIG_FILE, next);
   return next;

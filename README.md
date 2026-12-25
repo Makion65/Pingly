@@ -17,6 +17,8 @@ machine (or LAN), so conversations, files, and settings never leave your compute
   passed through to servers that support them.
 - **Re-send and delete** any message (deleting truncates the conversation from that
   point, and cleans up its attachments).
+- **Right-click menus** everywhere: cut/copy/paste/select-all in fields, copy message
+  or selection on chat text, and copy/open on links and code blocks.
 
 ### Attachments
 - Add files by **pasting**, **drag & drop**, or the **+** button — up to 10 per message.
@@ -32,6 +34,18 @@ machine (or LAN), so conversations, files, and settings never leave your compute
 - Create, rename, search, switch, and delete threads from the sidebar.
 - Append-only history designed to keep the server's **prompt prefix cache** warm
   (no mid-history edits on the wire).
+- **AI-polished titles**: threads get an instant local title from your first message,
+  then an optional tiny LLM request refreshes it at conversation checkpoints. Manual
+  renames lock a thread forever, and the feature can be turned off in Settings.
+
+### Tool use (MCP)
+- Connect any [Model Context Protocol](https://modelcontextprotocol.io) server from
+  **Settings → MCP** — both **stdio** (local command) and **streamable-HTTP**
+  transports, up to 20 servers.
+- Tools are namespaced per server (`server__tool`) and the model can call them in a
+  multi-step loop; you can approve all tools or pick specific ones per server.
+- Tool servers are managed in the main process with connection health reporting, and
+  a headless fixture server is included for testing: `npm run mcp:test`.
 
 ### Model server management
 - **Status pill** in the header: offline / model loading (with elapsed seconds) / ready —
@@ -49,6 +63,9 @@ machine (or LAN), so conversations, files, and settings never leave your compute
   and snapshotted per model profile.
 - A **Connect** button probes the server and lists the models it serves (works with
   PolyStrata and Ollama-style `/v1/models` endpoints).
+- **Themes**: pick from seven color palettes (Dark Aurora, Crystal, Champagne,
+  Sea Glass, Rose Quartz, Sunset, Borealis) — your choice persists across restarts.
+- MCP servers and the auto-titling toggle also live here.
 
 ## Getting started
 
@@ -73,6 +90,14 @@ npm run smoke
 ```
 Boots the app headlessly, verifies the window loads and the renderer survives, and exits
 with code 0 on success — handy for CI or a quick sanity check after changes.
+
+### Building a Windows installer
+```sh
+npm run pack   # unpacked build in release/ (fast sanity check)
+npm run dist   # NSIS installer + portable .exe in release/
+```
+Both are powered by [electron-builder](https://www.electron.build/) and produce
+`Pingly-<version>-setup-x64.exe` and `Pingly-<version>-portable-x64.exe`.
 
 ## Where your data lives
 

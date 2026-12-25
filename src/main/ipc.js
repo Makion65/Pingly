@@ -4,13 +4,17 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { ipcMain, dialog, BrowserWindow, shell } = require('electron');
+const { ipcMain, dialog, BrowserWindow, shell, clipboard } = require('electron');
 const configStore = require('./config-store');
 const threadStore = require('./thread-store');
 const attachmentStore = require('./attachment-store');
 const { streamChat, listModels } = require('./polystrata-client');
 const { StreamMetrics, estimatePromptChars } = require('./metrics');
 const dlog = require('./debug-log');
+const { runToolTurn, stableJson } = require('./mcp/tool-loop');
+const { executeTool } = require('./mcp/tool-executor');
+const { probeEngine } = require('./mcp/tool-call-parser');
+const autoTitle = require('./auto-title');
 
 const MAX_TEXT_CHARS = 100000;
 const MAX_INLINE_TEXT_CHARS = 100000; // per text attachment inlined into the prompt
@@ -42,12 +46,67 @@ function guessMime(name) {
 //   The prefix before the duplicate is unchanged, so the cache stays warm.
 function buildOutgoingMessages(thread) {
   const messages = [];
+  // Tool-aware serialization, chosen by the thread's frozen catalog mode:
+  //   'native'   -> OpenAI tool_calls + role:'tool' result messages
+  //   'prompted' -> the model's fenced blocks replayed as assistant text,
+  //                 results fed back as user messages in the exact shape the
+  //                 prompt block promises ("[Tool result: <server>.<tool>]")
+  //   null       -> plain chat (no catalog)
+  const mode = thread.toolCatalog && thread.toolCatalog.mode === 'native'
+    ? 'native'
+    : (thread.toolCatalog ? 'prompted' : null);
+  // Tool results that exist, for dangling-call protection: an assistant
+  // tool_call is only replayed when its result message is present.
+  const resultIds = new Set();
+  if (mode === 'native') {
+    for (const m of thread.messages) {
+      if (m.role === 'tool' && typeof m.toolCallId === 'string' && m.toolCallId) resultIds.add(m.toolCallId);
+    }
+  }
   let lastUserTextKey = null;
   if (thread.systemPrompt) messages.push({ role: 'system', content: thread.systemPrompt });
   for (const m of thread.messages) {
+    if (m.role === 'tool') {
+      const result = typeof m.result === 'string' ? m.result : '';
+      if (mode === 'native') {
+        messages.push({ role: 'tool', tool_call_id: m.toolCallId || '', content: result });
+      } else {
+        messages.push({ role: 'user', content: `[Tool result: ${m.server || '?'}.${m.tool || '?'}]\n${result}` });
+        lastUserTextKey = null; // tool results must never be deduped away
+      }
+      continue;
+    }
     if (m.role === 'assistant') {
-      messages.push({ role: 'assistant', content: typeof m.content === 'string' ? m.content : '' });
       lastUserTextKey = null;
+      const calls = Array.isArray(m.toolCalls) ? m.toolCalls : [];
+      if (mode === 'native' && calls.length > 0) {
+        const toolCalls = calls
+          .filter((c) => c && typeof c.id === 'string' && c.id && resultIds.has(c.id))
+          .map((c) => ({
+            id: c.id,
+            type: 'function',
+            function: { name: c.key || `${c.server}.${c.tool}`, arguments: stableJson(c.args || {}) }
+          }));
+        if (toolCalls.length > 0) {
+          messages.push({
+            role: 'assistant',
+            content: typeof m.content === 'string' && m.content ? m.content : null,
+            tool_calls: toolCalls
+          });
+          continue;
+        }
+      }
+      if (mode === 'prompted' && calls.length > 0) {
+        // Replay the exact fenced blocks the model emitted (deterministic
+        // key order => byte-identical to what was stored in the transcript).
+        const blocks = calls
+          .map((c) => '```tool-call\n' + JSON.stringify({ server: c.server, tool: c.tool, args: c.args || {} }) + '\n```')
+          .join('\n');
+        const content = typeof m.content === 'string' && m.content.trim() ? `${m.content}\n\n${blocks}` : blocks;
+        messages.push({ role: 'assistant', content });
+        continue;
+      }
+      messages.push({ role: 'assistant', content: typeof m.content === 'string' ? m.content : '' });
       continue;
     }
     const atts = Array.isArray(m.attachments) ? m.attachments : [];
@@ -95,8 +154,46 @@ function buildOutgoingMessages(thread) {
   }
   return messages;
 }
-function registerIpc({ monitor, processManager, getConfig }) {
+function registerIpc({ monitor, processManager, getConfig, mcp, broadcast }) {
   const activeStreams = new Map(); // threadId -> AbortController
+  // AI auto-naming pushes renamed titles to open windows via the broadcast fn.
+  autoTitle.init({ broadcast });
+
+  // Native tool-calling capability probe, cached per engine config (a probe is
+  // a full request; never re-probe on every thread creation). Invalidated
+  // automatically when baseUrl/model/apiKey change.
+  const nativeProbeCache = { key: '', native: false, detail: '' };
+  async function engineSupportsNativeTools(config) {
+    const key = `${config.baseUrl}|${config.model}|${config.apiKey}`;
+    if (nativeProbeCache.key === key) return nativeProbeCache;
+    let probe = { native: false, detail: 'probe failed' };
+    try {
+      probe = await probeEngine({ baseUrl: config.baseUrl, apiKey: config.apiKey, model: config.model });
+    } catch (err) {
+      probe = { native: false, detail: err && err.message ? err.message : String(err) };
+    }
+    nativeProbeCache.key = key;
+    nativeProbeCache.native = Boolean(probe.native);
+    nativeProbeCache.detail = probe.detail || '';
+    dlog('mcp', `native tool probe (${key}):`, nativeProbeCache.native, '-', nativeProbeCache.detail);
+    return nativeProbeCache;
+  }
+
+  // Tool catalog snapshot for a NEW thread: null when MCP is off / no ready
+  // tools. Mode A ('native') when the engine honours function calling, else
+  // mode B ('prompted') with the instruction block baked into the system
+  // prompt snapshot (byte-stable for the whole thread — prefix-cache safety).
+  async function snapshotToolCatalog(config) {
+    if (!mcp || !config.mcp || config.mcp.enabled !== true || !mcp.hasReadyTools()) return null;
+    const catalog = mcp.buildCatalog();
+    if (!catalog.keys.length) return null;
+    const probe = await engineSupportsNativeTools(config);
+    if (probe.native) {
+      return { mode: 'native', keys: catalog.keys, text: '' };
+    }
+    const text = mcp.buildCatalogText();
+    return text ? { mode: 'prompted', keys: catalog.keys, text } : null;
+  }
 
   const wrap = (fn) => async (event, payload) => {
     try {
@@ -117,10 +214,22 @@ function registerIpc({ monitor, processManager, getConfig }) {
   // ---- Threads ------------------------------------------------------------
   handle('threads:list', () => threadStore.listThreads());
   handle('threads:get', (e, p) => threadStore.getThread(p && p.id));
-  handle('threads:create', (e, p) => threadStore.createThread({
-    title: p && typeof p.title === 'string' ? p.title : '',
-    systemPrompt: getConfig().systemPrompt // snapshotted at creation, kept identical across turns
-  }));
+  handle('threads:create', async (e, p) => {
+    const config = getConfig();
+    // Tool catalog is frozen at creation: mode + keys + (mode B) instruction
+    // text. In prompted mode the instruction block is appended to the system
+    // prompt snapshot so every turn sends byte-identical prefixes.
+    const toolCatalog = await snapshotToolCatalog(config);
+    let systemPrompt = config.systemPrompt; // snapshotted at creation, kept identical across turns
+    if (toolCatalog && toolCatalog.mode === 'prompted' && toolCatalog.text) {
+      systemPrompt = `${systemPrompt}\n\n${toolCatalog.text}`;
+    }
+    return threadStore.createThread({
+      title: p && typeof p.title === 'string' ? p.title : '',
+      systemPrompt,
+      toolCatalog
+    });
+  });
   handle('threads:rename', (e, p) => threadStore.renameThread(p && p.id, p && p.title));
   handle('threads:delete', (e, p) => {
     const id = threadStore.assertThreadId(p && p.id);
@@ -277,6 +386,8 @@ function registerIpc({ monitor, processManager, getConfig }) {
     const thread = threadStore.getThread(threadId);
     if (!thread) throw new Error('Thread not found');
     if (activeStreams.has(threadId)) throw new Error('A response is already streaming in this conversation');
+    // A new turn supersedes any pending/in-flight auto-title job for this thread.
+    autoTitle.cancel(threadId);
 
     const metas = attachmentStore.takePending(threadId, ids);
     if (metas.length !== ids.length) throw new Error('Some attachments are no longer available — please re-attach them');
@@ -302,6 +413,72 @@ function registerIpc({ monitor, processManager, getConfig }) {
     const send = (channel, payload) => {
       if (!event.sender.isDestroyed()) event.sender.send(channel, { threadId, ...payload });
     };
+
+    // ---- Tool turn (thread has a frozen MCP catalog and servers are live) ----
+    // The agentic loop owns persistence + streaming for this turn; the plain
+    // path below only runs for threads without a catalog (or when every MCP
+    // server went away, so chat never blocks on MCP health).
+    if (stored.toolCatalog && mcp && mcp.hasReadyTools()) {
+      const catalog = stored.toolCatalog;
+      const tools = catalog.mode === 'native' ? mcp.getToolSchemas(catalog.keys) : undefined;
+      let partial = '';
+      let lastMetricsPush = 0;
+      try {
+        const result = await runToolTurn({
+          threadId,
+          threadStore,
+          manager: mcp,
+          config,
+          mode: catalog.mode,
+          tools,
+          signal: controller.signal,
+          onDelta: (delta, isReasoning) => {
+            if (isReasoning) {
+              metrics.onReasoningDelta(delta);
+              send('chat:delta', { delta, reasoning: true });
+            } else {
+              partial += delta;
+              metrics.onDelta(delta);
+              send('chat:delta', { delta });
+            }
+            const now = Date.now();
+            if (now - lastMetricsPush > 200) {
+              lastMetricsPush = now;
+              send('chat:metrics', metrics.snapshot());
+            }
+          },
+          send,
+          buildMessages: () => buildOutgoingMessages(threadStore.getThread(threadId)),
+          maxIterations: 8
+        });
+        metrics.setUsage(result.usage);
+        const finalThread = threadStore.getThread(threadId);
+        const lastMsg = finalThread && finalThread.messages.length
+          ? finalThread.messages[finalThread.messages.length - 1]
+          : null;
+        const snap = metrics.snapshot();
+        send('chat:done', {
+          messageId: lastMsg && lastMsg.role === 'assistant' ? lastMsg.id : null,
+          text: result.text,
+          usage: result.usage || null,
+          metrics: snap,
+          cancelled: false
+        });
+        autoTitle.schedule(threadId);
+        return { text: result.text, usage: result.usage || null, metrics: snap, cancelled: false };
+      } catch (err) {
+        const aborted = Boolean(err && (err.name === 'AbortError' || /abort/i.test(String(err && err.message))));
+        if (aborted) {
+          // runToolTurn already persisted the partial text (cancellation safety).
+          const snap = metrics.snapshot();
+          send('chat:done', { messageId: null, text: partial, usage: null, metrics: snap, cancelled: true });
+          return { text: partial, usage: null, metrics: snap, cancelled: true };
+        }
+        throw err;
+      } finally {
+        activeStreams.delete(threadId);
+      }
+    }
 
     let partial = '';
     let lastMetricsPush = 0;
@@ -353,6 +530,7 @@ function registerIpc({ monitor, processManager, getConfig }) {
       threadStore.appendMessage(threadId, assistantMsg);
       const snap = metrics.snapshot();
       send('chat:done', { messageId: assistantMsg.id, text: result.text, usage: result.usage || null, metrics: snap, cancelled: false });
+      autoTitle.schedule(threadId);
       return { text: result.text, usage: result.usage || null, metrics: snap, cancelled: false };
     } catch (err) {
       const aborted = Boolean(err && (err.name === 'AbortError' || /abort/i.test(String(err && err.message))));
@@ -380,6 +558,7 @@ function registerIpc({ monitor, processManager, getConfig }) {
 
   handle('chat:cancel', (e, p) => {
     const threadId = threadStore.assertThreadId(p && p.threadId);
+    autoTitle.cancel(threadId); // a stopped turn should not trigger titling
     const ctrl = activeStreams.get(threadId);
     if (ctrl) {
       ctrl.abort();
@@ -416,12 +595,67 @@ function registerIpc({ monitor, processManager, getConfig }) {
     const payloadKey = p && typeof p.apiKey === 'string' ? p.apiKey.trim() : '';
     return listModels(baseUrl, payloadKey || getConfig().apiKey);
   });
+  // ---- MCP ----------------------------------------------------------------
+  // Server list + live status for Settings. State changes are also pushed to
+  // the renderer via 'mcp:state' broadcasts (main.js wires manager onChange).
+  handle('mcp:list', () => (mcp ? mcp.listStatus() : []));
+  // Save the MCP config (validated + normalized by config-store), then
+  // reconcile live connections so only changed/added/removed servers churn.
+  handle('mcp:save', async (e, p) => {
+    const payload = p && p.mcp && typeof p.mcp === 'object' ? p.mcp : p;
+    if (!payload || typeof payload !== 'object') throw new Error('Invalid mcp payload');
+    const saved = configStore.setConfig({ mcp: payload });
+    if (mcp) await mcp.syncWithConfig();
+    return { mcp: saved.mcp, status: mcp ? mcp.listStatus() : [] };
+  });
+  // Settings "Test" button: run one tool through the production executor
+  // (same timeout/size caps the agentic loop uses).
+  handle('mcp:test-tool', async (e, p) => {
+    if (!mcp) throw new Error('MCP is not available');
+    const serverId = p && typeof p.serverId === 'string' ? p.serverId : '';
+    const toolName = p && typeof p.toolName === 'string' ? p.toolName : '';
+    if (!serverId || !toolName) throw new Error('serverId and toolName are required');
+    const args = p && p.args && typeof p.args === 'object' ? p.args : {};
+    return executeTool({ manager: mcp, serverId, toolName, args, timeoutMs: 30000, maxChars: 4000 });
+  });
+  // Whether the current engine honours native function calling (Settings info
+  // line; also decides mode A vs mode B for new threads).
+  handle('mcp:probe', async () => engineSupportsNativeTools(getConfig()));
+
   handle('app:openExternal', (e, p) => {
     if (typeof p.url === 'string' && /^https?:\/\//i.test(p.url)) {
       shell.openExternal(p.url);
       return true;
     }
     return false;
+  });
+
+  // ---- Clipboard (right-click context menu) --------------------------------
+  // The sandboxed renderer cannot read/write the OS clipboard directly, so
+  // the custom right-click menu round-trips text through here.
+  handle('clipboard:readText', () => {
+    try { return clipboard.readText(); } catch { return ''; }
+  });
+  handle('clipboard:writeText', (e, p) => {
+    const text = typeof (p && p.text) === 'string' ? p.text : '';
+    if (!text) return false;
+    clipboard.writeText(text.slice(0, 1000000));
+    return true;
+  });
+
+  // ---- Preview pane download --------------------------------------------------
+  // "Save as…" for a code block: native save dialog + utf8 write in main.
+  handle('files:saveAs', async (e, p) => {
+    const text = typeof (p && p.text) === 'string' ? p.text : '';
+    if (!text) throw new Error('Nothing to save');
+    const win = BrowserWindow.fromWebContents(e.sender);
+    const res = await dialog.showSaveDialog(win, {
+      title: 'Save file',
+      defaultPath: String((p && p.name) || 'download.txt').slice(0, 120)
+    });
+    if (res.canceled || !res.filePath) return { saved: false };
+    fs.writeFileSync(res.filePath, text, 'utf8');
+    return { saved: true, filePath: res.filePath };
   });
 }
 

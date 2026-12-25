@@ -46,7 +46,7 @@ function deriveTitle(text) {
   return firstLine.length > 60 ? `${firstLine.slice(0, 57)}...` : firstLine;
 }
 
-function createThread({ title, systemPrompt }) {
+function createThread({ title, systemPrompt, toolCatalog }) {
   const id = crypto.randomUUID();
   const now = Date.now();
   const thread = {
@@ -55,6 +55,16 @@ function createThread({ title, systemPrompt }) {
     // System prompt is snapshotted at creation and kept byte-for-byte identical
     // across every turn so PolyStrata's prefix cache stays warm.
     systemPrompt: typeof systemPrompt === 'string' ? systemPrompt : '',
+    // Tool catalog snapshot, fixed at creation: the tool instructions/schemas
+    // sent to the model stay byte-stable across the whole thread (prefix-cache
+    // safety). null = plain chat, no MCP tools.
+    toolCatalog: toolCatalog && typeof toolCatalog === 'object'
+      ? {
+          mode: toolCatalog.mode === 'native' ? 'native' : 'prompted',
+          keys: Array.isArray(toolCatalog.keys) ? [...toolCatalog.keys] : [],
+          text: typeof toolCatalog.text === 'string' ? toolCatalog.text : ''
+        }
+      : null,
     createdAt: now,
     updatedAt: now,
     messages: []
@@ -81,7 +91,25 @@ function renameThread(id, title) {
   const thread = getThread(id);
   if (!thread) throw new Error('Thread not found');
   thread.title = title.trim().slice(0, 120);
+  // Manual renames are permanent: the AI auto-namer (src/main/auto-title.js)
+  // never touches a locked title again.
+  thread.titleLocked = true;
   thread.updatedAt = Date.now();
+  persistThread(thread);
+  return thread;
+}
+
+// AI-generated title update. Refuses to touch a manually-locked title, and
+// deliberately leaves `updatedAt` alone so an auto-rename never reshuffles
+// the sidebar's sort order while the conversation is still open.
+function setAutoTitle(id, title) {
+  assertThreadId(id);
+  if (typeof title !== 'string' || !title.trim()) return null;
+  const thread = getThread(id);
+  if (!thread || thread.titleLocked) return null;
+  const next = title.trim().slice(0, 120);
+  if (next === thread.title) return thread;
+  thread.title = next;
   persistThread(thread);
   return thread;
 }
@@ -160,5 +188,5 @@ function searchThreads(query) {
 
 module.exports = {
   assertThreadId, threadFile, getThread, listThreads, createThread,
-  renameThread, deleteThread, appendMessage, updateMessage, truncateAfterMessage, searchThreads, deriveTitle
+  renameThread, setAutoTitle, deleteThread, appendMessage, updateMessage, truncateAfterMessage, searchThreads, deriveTitle
 };

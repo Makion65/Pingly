@@ -19,11 +19,16 @@ function authHeader(config) {
 }
 
 /**
- * Stream a chat completion. Resolves with {text, finishReason, usage}.
+ * Stream a chat completion. Resolves with {text, finishReason, usage, toolCalls}.
  * Throws on HTTP errors / network failure; rejects with an AbortError-named
  * error when `signal` is aborted (caller persists whatever partial text).
+ *
+ * `tools` (optional): OpenAI-style tools[] schemas. When present, `tool_choice`
+ * is sent as 'auto' and any streamed tool_calls are accumulated and returned
+ * as [{ id, name, arguments (parsed object), argumentsRaw }] so the agentic
+ * loop can execute them (mode A — native function calling).
  */
-async function streamChat({ config, messages, signal, onDelta }) {
+async function streamChat({ config, messages, signal, onDelta, tools }) {
   const base = normalizeBase(config.baseUrl);
   const payload = {
     model: config.model,
@@ -32,6 +37,10 @@ async function streamChat({ config, messages, signal, onDelta }) {
     stream: true,
     stream_options: { include_usage: true }
   };
+  if (Array.isArray(tools) && tools.length > 0) {
+    payload.tools = tools;
+    payload.tool_choice = 'auto';
+  }
   // Only send the extra sampling fields when they carry meaning, so servers
   // that don't understand them (or that reject unknown fields) keep working.
   if (Number.isFinite(config.repetitionPenalty) && config.repetitionPenalty > 1) {
@@ -109,6 +118,8 @@ async function streamChat({ config, messages, signal, onDelta }) {
   let text = '';
   let finishReason = null;
   let usage = null;
+  // Accumulated streamed tool_calls, indexed by the chunk's `index` field.
+  const toolCallsAcc = [];
 
   const handleLine = (raw) => {
     const line = raw.replace(/\r$/, '');
@@ -138,6 +149,29 @@ async function streamChat({ config, messages, signal, onDelta }) {
         : (typeof delta.reasoning === 'string' && delta.reasoning ? delta.reasoning : '');
       if (reasoning && onDelta) onDelta(reasoning, true);
     }
+    // Native function calling: tool_calls arrive as streamed deltas keyed by
+    // `index` (id + name on the first fragment, arguments stringified in
+    // pieces). Some servers also send the complete tool_calls on
+    // delta.message / choice.message — accept both shapes.
+    const incomingCalls = (delta && Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0)
+      ? delta.tool_calls
+      : ((choice && choice.message && Array.isArray(choice.message.tool_calls) && choice.message.tool_calls.length > 0)
+        ? choice.message.tool_calls
+        : null);
+    if (incomingCalls) {
+      for (const tc of incomingCalls) {
+        if (!tc || typeof tc !== 'object') continue;
+        const idx = Number.isInteger(tc.index) ? tc.index : toolCallsAcc.length;
+        while (toolCallsAcc.length <= idx) toolCallsAcc.push({ id: '', name: '', argsBuf: '' });
+        const acc = toolCallsAcc[idx];
+        if (typeof tc.id === 'string' && tc.id) acc.id = tc.id;
+        const fn = tc.function && typeof tc.function === 'object' ? tc.function : null;
+        if (fn) {
+          if (typeof fn.name === 'string' && fn.name) acc.name = fn.name;
+          if (typeof fn.arguments === 'string') acc.argsBuf += fn.arguments;
+        }
+      }
+    }
     if (choice && choice.finish_reason) finishReason = choice.finish_reason;
     if (json.usage && typeof json.usage === 'object') usage = json.usage; // may arrive on an empty-choices final chunk
   };
@@ -153,7 +187,28 @@ async function streamChat({ config, messages, signal, onDelta }) {
     for (const l of buffer.split('\n')) handleLine(l);
   }
 
-  return { text, finishReason, usage };
+  // Finalize accumulated tool_calls: parse each arguments buffer (tolerate
+  // malformed JSON by keeping an empty object plus the raw string).
+  const toolCalls = toolCallsAcc
+    .filter((tc) => tc.name)
+    .map((tc, i) => {
+      let parsed = {};
+      const raw = tc.argsBuf || '';
+      if (raw) {
+        try {
+          const p = JSON.parse(raw);
+          if (p && typeof p === 'object' && !Array.isArray(p)) parsed = p;
+        } catch { /* keep {} */ }
+      }
+      return {
+        id: tc.id || `call_${i}`,
+        name: tc.name,
+        arguments: parsed,
+        argumentsRaw: raw
+      };
+    });
+
+  return { text, finishReason, usage, toolCalls };
 }
 
 // Candidate model-list endpoints, tried in order:

@@ -50,6 +50,7 @@
     renameThread: (id, title) => unwrap(api.threads.rename(id, title)),
     deleteThread: (id) => unwrap(api.threads.remove(id)),
     searchThreads: (query) => unwrap(api.threads.search(query)),
+    onThreadsUpdated: (cb) => api.threads.onUpdated(cb),
     // messages (delete a turn / re-send a user turn)
     deleteMessage: (threadId, messageId) => unwrap(api.messages.remove(threadId, messageId)),
     resendMessage: (threadId, messageId) => unwrap(api.messages.resend(threadId, messageId)),
@@ -66,6 +67,13 @@
     onDelta: (cb) => api.chat.onDelta(cb),
     onMetrics: (cb) => api.chat.onMetrics(cb),
     onDone: (cb) => api.chat.onDone(cb),
+    onToolActivity: (cb) => api.chat.onToolActivity(cb),
+    // mcp
+    listMcpServers: () => unwrap(api.mcp.list()),
+    saveMcp: (mcpConfig) => unwrap(api.mcp.save(mcpConfig)),
+    testMcpTool: (serverId, toolName, args) => unwrap(api.mcp.testTool(serverId, toolName, args)),
+    probeMcpTools: () => unwrap(api.mcp.probe()),
+    onMcpState: (cb) => api.mcp.onState(cb),
     // server + misc
     getServerStatus: () => unwrap(api.server.status()),
     startServer: () => unwrap(api.server.start()),
@@ -73,7 +81,11 @@
     listModels: (baseUrl, apiKey) => unwrap(api.server.listModels(baseUrl, apiKey)),
     onServerState: (cb) => api.server.onState(cb),
     switchModel: (profileId) => unwrap(api.models.switchTo(profileId)),
-    openExternal: (url) => api.app.openExternal(url)
+    openExternal: (url) => api.app.openExternal(url),
+    // clipboard (right-click menu) + preview download
+    readClipboardText: () => unwrap(api.clipboard.readText()),
+    writeClipboardText: (text) => unwrap(api.clipboard.writeText(text)),
+    saveFileAs: (name, text) => unwrap(api.files.saveAs(name, text))
   };
 
   // Shared helpers used across views

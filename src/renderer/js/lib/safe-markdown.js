@@ -42,7 +42,10 @@
       ? `<span class="code-lang">${escapeHtml(block.lang)}</span>`
       : '<span class="code-lang">code</span>';
     return `<div class="code-block"><div class="code-head">${lang}` +
-      `<button type="button" class="btn-copy-code" title="Copy code">Copy</button></div>` +
+      `<span class="code-head-actions">` +
+      `<button type="button" class="btn-copy-code" title="Copy code">Copy</button>` +
+      `<button type="button" class="btn-preview-code" title="Open split-screen preview">Preview</button>` +
+      `</span></div>` +
       `<pre><code>${escapeHtml(block.code)}</code></pre></div>`;
   }
 

@@ -115,6 +115,10 @@
     const settings = $('view-settings');
     if (chat) chat.classList.toggle('hidden', name !== 'chat');
     if (settings) settings.classList.toggle('hidden', name !== 'settings');
+    // The split-screen preview only makes sense next to the chat.
+    if (name !== 'chat' && window.ChatView && window.ChatView.closePreview) {
+      window.ChatView.closePreview();
+    }
     // Pull the freshest config each time Settings becomes visible.
     if (name === 'settings' && window.SettingsView && window.SettingsView.refresh) {
       window.SettingsView.refresh();
@@ -144,11 +148,11 @@
   }
 
   async function createThread() {
-    const answer = await askText('New conversation', 'New chat');
-    if (answer === null) return; // user cancelled
-    const title = answer || 'New chat';
+    // No title prompt: the thread starts as "New conversation", the first
+    // user message derives an instant local title (thread-store), and the
+    // main-process auto-namer refines it at turn checkpoints (auto-title.js).
     try {
-      const created = await window.PinglyIpc.createThread(title);
+      const created = await window.PinglyIpc.createThread('New conversation');
       if (window.ThreadSidebar && window.ThreadSidebar.refresh) {
         await window.ThreadSidebar.refresh();
       }
@@ -220,6 +224,23 @@
     if (btnRename) btnRename.addEventListener('click', renameCurrentThread);
     const btnDelete = $('btn-delete');
     if (btnDelete) btnDelete.addEventListener('click', deleteCurrentThread);
+  }
+
+  // Live title updates from the main-process AI auto-namer
+  // (src/main/auto-title.js): refresh the sidebar row and, when the renamed
+  // conversation is the open one, the header title. Never re-renders messages.
+  function initThreadTitleUpdates() {
+    if (!window.PinglyIpc || !window.PinglyIpc.onThreadsUpdated) return;
+    window.PinglyIpc.onThreadsUpdated(async (payload) => {
+      if (!payload || !payload.id || typeof payload.title !== 'string') return;
+      if (payload.id === currentThreadId) {
+        const titleEl = $('chat-title');
+        if (titleEl) titleEl.textContent = payload.title;
+      }
+      if (window.ThreadSidebar && window.ThreadSidebar.refresh) {
+        await window.ThreadSidebar.refresh();
+      }
+    });
   }
 
   // ---------------- server status pill ----------------
@@ -527,6 +548,15 @@ async function boot() {
 
     console.log('[app] boot: start');
 
+    // Apply the saved color theme before anything else renders, to avoid a
+    // flash of the default palette. Failure here is non-fatal (falls back
+    // to aurora).
+    if (window.PinglyTheme) {
+      window.PinglyIpc.getConfig()
+        .then((cfg) => window.PinglyTheme.apply(cfg && cfg.theme))
+        .catch(() => { /* keep default theme */ });
+    }
+
     // Watchdog: if boot() hasn't finished within 8s, force a definitive
     // pill state instead of leaving it stuck on "Checking…".
     bootWatchdog = setTimeout(() => {
@@ -547,6 +577,8 @@ async function boot() {
     try { initServerStatusMonitor(); } catch (err) { console.error('[app] initServerStatusMonitor failed:', err); }
 
     try { initThreadActions(); } catch (err) { console.error('[app] initThreadActions failed:', err); }
+
+    try { initThreadTitleUpdates(); } catch (err) { console.error('[app] initThreadTitleUpdates failed:', err); }
 
     // Header navigation: real ids in index.html are #btn-settings (chat →
     // settings) and #btn-back-chat (settings → chat).

@@ -21,13 +21,25 @@
     rafPending: false,
     liveEl: null,       // bubble content element receiving answer deltas
     reasoningEl: null,      // <details> block inside the live bubble
-    reasoningTextEl: null   // text container inside the reasoning block
+    reasoningTextEl: null,  // text container inside the reasoning block
+    activityEl: null,       // live tool-activity container inside the bubble
+    activityRows: new Map(),  // activityId -> DOM row
+    activityInfo: new Map()   // activityId -> "server.tool" label
   };
 
   // ---------------- helpers ----------------
 
-  function roleLabel(role) { return role === 'user' ? 'You' : 'Pingly'; }
-  function avatarText(role) { return role === 'user' ? '☺' : 'P'; }
+  function roleLabel(role) { return role === 'user' ? 'You' : role === 'tool' ? 'Tool' : 'Pingly'; }
+  function avatarText(role) { return role === 'user' ? '☺' : role === 'tool' ? '🔧' : 'P'; }
+
+  function argsPreview(args) {
+    let s = '';
+    try {
+      s = JSON.stringify(args || {});
+      if (s.length > 56) s = `${s.slice(0, 56)}…`;
+    } catch { s = ''; }
+    return s === '{}' ? '' : ` ${s}`;
+  }
 
   async function attDataUrl(threadId, att) {
     const key = `${threadId}:${att.id}`;
@@ -109,7 +121,47 @@
     else mdBlockCache.delete(el);
   }
 
+  // Tool-result message: a compact card (server.tool, status, duration) with
+  // the raw result text. No copy/delete actions — deleting a single tool
+  // result would orphan its assistant tool_call, and the UI only truncates
+  // from user/assistant boundaries.
+  function buildToolResultEl(msg) {
+    const row = document.createElement('div');
+    row.className = 'msg tool';
+    const avatar = document.createElement('div');
+    avatar.className = 'msg-avatar';
+    avatar.textContent = '🔧';
+    const body = document.createElement('div');
+    body.className = 'msg-body';
+    const role = document.createElement('div');
+    role.className = 'msg-role';
+    role.textContent = `Tool · ${window.PinglyUi.formatTime(msg.createdAt)}`;
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    const card = document.createElement('div');
+    card.className = 'tool-result-card';
+    const head = document.createElement('div');
+    head.className = 'tool-result-head';
+    const ok = msg.status === 'ok';
+    const mark = document.createElement('span');
+    mark.className = ok ? 'tool-status-ok' : 'tool-status-err';
+    mark.textContent = ok ? '✓' : '✗';
+    const name = document.createElement('span');
+    const dur = Number.isFinite(msg.durationMs) && msg.durationMs > 0 ? ` · ${msg.durationMs}ms` : '';
+    name.textContent = `${msg.server || '?'}.${msg.tool || '?'}${msg.truncated ? ' (truncated)' : ''}${dur}`;
+    head.append(mark, name);
+    const pre = document.createElement('pre');
+    pre.className = 'tool-result-text';
+    pre.textContent = typeof msg.result === 'string' ? msg.result : '';
+    card.append(head, pre);
+    bubble.appendChild(card);
+    body.append(role, bubble);
+    row.append(avatar, body);
+    return row;
+  }
+
   function buildMessageEl(msg) {
+    if (msg.role === 'tool') return buildToolResultEl(msg);
     const row = document.createElement('div');
     row.className = `msg ${msg.role === 'user' ? 'user' : 'assistant'}`;
     if (msg.id) row.dataset.messageId = msg.id;
@@ -141,6 +193,20 @@
       content.innerHTML = window.SafeMarkdown.escapeHtml(msg.content).replace(/\n/g, '<br>');
     }
     bubble.appendChild(content);
+    // Assistant turns that called tools: show what was called as compact chips
+    // under the bubble (the results render as their own tool rows below).
+    if (msg.role === 'assistant' && Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
+      const chips = document.createElement('div');
+      chips.className = 'tool-call-chips';
+      for (const c of msg.toolCalls) {
+        const chip = document.createElement('span');
+        chip.className = 'tool-chip';
+        chip.textContent = `⚙ ${c.server || '?'}.${c.tool || '?'}${argsPreview(c.args)}`;
+        if (c.key) chip.title = `Tool key: ${c.key}`;
+        chips.appendChild(chip);
+      }
+      bubble.appendChild(chips);
+    }
     body.append(role, bubble);
 
     // One-click copy on replies
@@ -258,6 +324,11 @@
     content.className = 'msg-content';
     content.innerHTML = '<div class="typing"><span></span><span></span><span></span></div>';
     bubble.appendChild(content);
+    // Live tool-activity rows (start/done/note) appear here while the agentic
+    // loop executes MCP tools between streams.
+    const activity = document.createElement('div');
+    activity.className = 'tool-activity hidden';
+    bubble.appendChild(activity);
     body.append(role, bubble);
     row.append(avatar, body);
     els.messages.classList.remove('hidden');
@@ -266,6 +337,9 @@
     stream.liveEl = content;
     stream.reasoningEl = reasoning;
     stream.reasoningTextEl = reasoningText;
+    stream.activityEl = activity;
+    stream.activityRows = new Map();
+    stream.activityInfo = new Map();
     scrollToBottom(true);
     return content;
   }
@@ -323,6 +397,9 @@
     stream.liveEl = null;
     stream.reasoningEl = null;
     stream.reasoningTextEl = null;
+    stream.activityEl = null;
+    stream.activityRows = new Map();
+    stream.activityInfo = new Map();
     stream.reasoning = '';
     if (onThreadChanged) onThreadChanged();
   }
@@ -573,11 +650,39 @@
         }
         return;
       }
+      const prevBtn = e.target.closest('.btn-preview-code');
+      if (prevBtn) {
+        const contentEl = prevBtn.closest('.msg-content');
+        const blocks = contentEl ? mdBlockCache.get(contentEl) : null;
+        const btns = contentEl ? Array.from(contentEl.querySelectorAll('.btn-preview-code')) : [];
+        const idx = btns.indexOf(prevBtn);
+        if (blocks && blocks[idx]) openPreview(blocks[idx].lang, blocks[idx].code);
+        return;
+      }
       const link = e.target.closest('a.md-link');
       if (link) {
         e.preventDefault();
         window.PinglyIpc.openExternal(link.href);
       }
+    });
+
+    // Right-click a code block: its own menu (Copy / Preview / Download).
+    // Runs on the messages container, i.e. before the document-level menu in
+    // context-menu.js, which skips already-handled (defaultPrevented) events.
+    els.messages.addEventListener('contextmenu', (e) => {
+      const block = e.target.closest('.code-block');
+      if (!block) return; // other right-clicks fall through to the global menu
+      e.preventDefault();
+      const contentEl = block.closest('.msg-content');
+      const blocks = contentEl ? mdBlockCache.get(contentEl) : null;
+      const all = contentEl ? Array.from(contentEl.querySelectorAll('.code-block')) : [];
+      const idx = all.indexOf(block);
+      const data = (blocks && blocks[idx]) ? blocks[idx] : { lang: '', code: block.textContent || '' };
+      window.PinglyContextMenu.show(e.clientX, e.clientY, [
+        { label: '⧉  Copy code', onClick: () => window.PinglyUi.copyText(data.code) },
+        { label: '⧉  Open preview', onClick: () => openPreview(data.lang, data.code) },
+        { label: '⬇  Download…', onClick: () => downloadCode(data.lang, data.code) }
+      ]);
     });
   }
 
@@ -586,10 +691,121 @@
     els.lightbox.classList.remove('hidden');
   }
 
+  // ---------------- split-screen preview ----------------
+  // Right side of #main: renders a code block live (HTML in a sandboxed
+  // iframe with an opaque origin — it can never touch the app), with Copy /
+  // Download / Close actions. Opened via the Preview button on a code block
+  // or its right-click menu.
+  const preview = { open: false, lang: '', code: '' };
+
+  const PREVIEW_EXT = {
+    html: 'html', htm: 'html', xhtml: 'html', svg: 'svg', xml: 'xml',
+    js: 'js', javascript: 'js', mjs: 'js', cjs: 'js', ts: 'ts', typescript: 'ts',
+    jsx: 'jsx', tsx: 'tsx',
+    css: 'css', scss: 'css',
+    md: 'md', markdown: 'md',
+    json: 'json', py: 'py', python: 'py',
+    csv: 'csv', yml: 'yml', yaml: 'yml', sh: 'sh', bat: 'bat', ps1: 'ps1',
+    txt: 'txt'
+  };
+
+  function previewFileName(lang) {
+    const ext = PREVIEW_EXT[String(lang || '').toLowerCase()] || 'txt';
+    return `pingly-code.${ext}`;
+  }
+
+  // Builds the document shown in the preview iframe. HTML is used verbatim;
+  // JS/CSS get a minimal shell; everything else falls back to plain <pre>.
+  function buildPreviewDoc(lang, code) {
+    const l = String(lang || '').toLowerCase();
+    // `</script` inside JS code would end the shell's script tag early.
+    const safeJs = code.replace(/<\/script/gi, '<\\/script');
+    if (l === 'html' || l === 'htm' || l === 'xhtml') return code;
+    if (l === 'js' || l === 'javascript' || l === 'mjs' || l === 'cjs' ||
+        l === 'ts' || l === 'typescript' || l === 'jsx' || l === 'tsx') {
+      return '<!doctype html><html><head><meta charset="utf-8">' +
+        '<style>body{font:13px/1.5 Consolas,monospace;background:#0b0713;color:#e9e4f5;' +
+        'padding:12px;margin:0;white-space:pre-wrap;word-break:break-word}</style></head><body>' +
+        '<script>\n(function(){var out=[];function flush(){document.getElementById("o").textContent=out.join("\\n");}' +
+        '["log","info","warn","error"].forEach(function(k){var o=console[k].bind(console);' +
+        'console[k]=function(){out.push(Array.prototype.map.call(arguments,function(a){' +
+        'try{return typeof a==="object"?JSON.stringify(a):String(a);}catch(e){return String(a);}}).join(" "));flush();o.apply(null,arguments);};});' +
+        'window.onerror=function(m,s,ln){out.push("Error: "+m+" (line "+ln+")");flush();};' +
+        'try{\n' + safeJs + '\n}catch(e){out.push("Error: "+e.message);flush();}' +
+        '})();\n</script><pre id="o"></pre></body></html>';
+    }
+    if (l === 'css' || l === 'scss') {
+      return '<!doctype html><html><head><meta charset="utf-8"><style>\n' + code +
+        '\n</style></head><body>' +
+        '<div class="preview-sample"><h1>Sample heading</h1><p>Some sample text to show off the styles.</p>' +
+        '<button type="button">A button</button><a href="#">A link</a>' +
+        '<ul><li>First item</li><li>Second item</li></ul>' +
+        '<input type="text" placeholder="Text input"><div class="card">A card</div></div></body></html>';
+    }
+    if (l === 'svg' || l === 'xml') {
+      return '<!doctype html><html><head><meta charset="utf-8">' +
+        '<style>body{background:#fff;margin:0;padding:12px}</style></head><body>' + code + '</body></html>';
+    }
+    // Fallback: plain code view (light-on-dark, escaped by the browser).
+    return '<!doctype html><html><head><meta charset="utf-8">' +
+      '<style>body{font:13px/1.5 Consolas,monospace;background:#0b0713;color:#e9e4f5;' +
+      'padding:12px;margin:0;white-space:pre-wrap;word-break:break-word}</style></head><body>' +
+      code.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') +
+      '</body></html>';
+  }
+
+  function openPreview(lang, code) {
+    preview.lang = String(lang || '').toLowerCase();
+    preview.code = String(code == null ? '' : code);
+    els.previewTitle.textContent = preview.lang ? `Preview · ${preview.lang}` : 'Preview';
+    els.previewBody.textContent = '';
+    const isMd = preview.lang === 'md' || preview.lang === 'markdown';
+    if (isMd) {
+      // Markdown renders through the same sanitizer as chat bubbles.
+      const div = document.createElement('div');
+      div.className = 'preview-md msg-content';
+      renderMarkdownInto(div, preview.code);
+      els.previewBody.appendChild(div);
+    } else {
+      const frame = document.createElement('iframe');
+      frame.className = 'preview-frame';
+      // sandbox WITHOUT allow-same-origin => opaque origin: the previewed
+      // content can run scripts but can never reach the app's DOM/storage.
+      frame.setAttribute('sandbox', 'allow-scripts');
+      frame.srcdoc = buildPreviewDoc(preview.lang, preview.code);
+      els.previewBody.appendChild(frame);
+    }
+    els.previewPane.classList.remove('hidden');
+    els.main.classList.add('split');
+    preview.open = true;
+  }
+
+  function closePreview() {
+    if (!preview.open) return;
+    preview.open = false;
+    els.previewBody.textContent = ''; // tears down any running iframe
+    els.previewPane.classList.add('hidden');
+    els.main.classList.remove('split');
+  }
+
+  async function downloadCode(lang, code) {
+    try {
+      const res = await window.PinglyIpc.saveFileAs(previewFileName(lang), String(code || ''));
+      if (res && res.saved) window.PinglyUi.toast(`Saved to ${res.filePath}`);
+    } catch (err) {
+      window.PinglyUi.toast(err.message, 'error');
+    }
+  }
+
+  function downloadCurrentPreview() {
+    downloadCode(preview.lang, preview.code);
+  }
+
   // ---------------- public API ----------------
 
   function openThread(thread) {
     currentThread = thread;
+    closePreview();
     clearPending();
     if (!stream.active) setStreamingUI(false);
     renderThread(thread);
@@ -598,6 +814,7 @@
 
   function clearCurrentThread() {
     currentThread = null;
+    closePreview();
     clearPending();
     els.messages.textContent = '';
     els.messages.classList.add('hidden');
@@ -642,6 +859,22 @@
     els.dropOverlay = document.getElementById('drop-overlay');
     els.lightbox = document.getElementById('lightbox');
     els.lightboxImg = document.getElementById('lightbox-img');
+    els.main = document.getElementById('main');
+    els.previewPane = document.getElementById('preview-pane');
+    els.previewBody = document.getElementById('preview-body');
+    els.previewTitle = document.getElementById('preview-title');
+
+    // Preview pane actions.
+    const btnPrevCopy = document.getElementById('btn-preview-copy');
+    if (btnPrevCopy) btnPrevCopy.addEventListener('click', () => {
+      window.PinglyUi.copyText(preview.code);
+      btnPrevCopy.textContent = 'Copied ✓';
+      setTimeout(() => { btnPrevCopy.textContent = 'Copy'; }, 1400);
+    });
+    const btnPrevDownload = document.getElementById('btn-preview-download');
+    if (btnPrevDownload) btnPrevDownload.addEventListener('click', downloadCurrentPreview);
+    const btnPrevClose = document.getElementById('btn-preview-close');
+    if (btnPrevClose) btnPrevClose.addEventListener('click', closePreview);
 
     els.composer.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -695,7 +928,46 @@
       // The pending sendChat() invoke resolves right after; finalizeStream
       // there reloads the thread from disk (single source of truth).
     });
+    // Live MCP tool activity (start / done / note) during an agentic turn.
+    // Rows accumulate inside the live bubble; the thread reload after
+    // finalize replaces them with the persisted tool-result cards.
+    window.PinglyIpc.onToolActivity((p) => {
+      if (!stream.active || !p || p.threadId !== stream.threadId) return;
+      const box = stream.activityEl;
+      if (!box) return;
+      box.classList.remove('hidden');
+      if (p.phase === 'start') {
+        const row = document.createElement('div');
+        row.className = 'tool-act-row';
+        row.textContent = `⏳ ${p.server || '?'}.${p.tool || '?'}${argsPreview(p.args)}…`;
+        box.appendChild(row);
+        stream.activityInfo.set(p.activityId, `${p.server || '?'}.${p.tool || '?'}`);
+        stream.activityRows.set(p.activityId, row);
+      } else if (p.phase === 'done') {
+        const label = stream.activityInfo.get(p.activityId) || 'tool';
+        let row = stream.activityRows.get(p.activityId);
+        if (!row) {
+          // A done without start (unknown tool, denied call) — append a fresh row.
+          row = document.createElement('div');
+          row.className = 'tool-act-row';
+          box.appendChild(row);
+        }
+        const mark = document.createElement('span');
+        mark.className = p.ok ? 'tool-act-ok' : 'tool-act-err';
+        mark.textContent = p.ok
+          ? `✓ ${label} · ${p.bytes} chars · ${p.durationMs}ms`
+          : `✗ ${label}${p.error ? ` — ${p.error}` : ''}`;
+        row.textContent = '';
+        row.appendChild(mark);
+      } else if (p.phase === 'note') {
+        const row = document.createElement('div');
+        row.className = 'tool-act-note';
+        row.textContent = p.text || '';
+        box.appendChild(row);
+      }
+      scrollToBottom(false);
+    });
   }
 
-  window.ChatView = { init, openThread, clearCurrentThread, reloadCurrent, isStreaming, showLightbox };
+  window.ChatView = { init, openThread, clearCurrentThread, reloadCurrent, isStreaming, showLightbox, closePreview };
 })();

@@ -57,6 +57,7 @@
       .find((p) => p.id === cfg.activeProfileId);
     els.profileName.value = prof ? prof.name : '';
     els.autostart.checked = Boolean(cfg.autoStartServer);
+    els.autoTitle.checked = cfg.autoTitle !== false;
     els.retention.value = cfg.attachmentRetention || 'always';
     for (const k of ['baseUrl', 'model', 'contextLimit', 'temperature', 'systemPrompt', 'profileName']) setError(k, '');
   }
@@ -117,6 +118,7 @@
         thinkingEffort: els.thinkingEffort.value,
         launcherPath: els.launcherPath.value.trim(),
         autoStartServer: els.autostart.checked,
+        autoTitle: els.autoTitle.checked,
         attachmentRetention: els.retention.value
       });
       window.PinglyUi.toast('Settings saved');
@@ -131,10 +133,28 @@
       savedConfig = await window.PinglyIpc.getConfig();
       fillForm(savedConfig);
       setConnectMsg('');
+      renderThemeGrid();
       refreshModelsQuietly(savedConfig.baseUrl);
+      await loadMcpSection();
     } catch (err) {
       window.PinglyUi.toast(`Could not load settings: ${err.message}`, 'error');
     }
+  }
+
+  // Load the MCP working copy from the saved config (deep copy: edits stay
+  // local until "Save MCP settings"), then merge in live server status.
+  async function loadMcpSection() {
+    const cfgMcp = (savedConfig && savedConfig.mcp) || {};
+    mcpDraft = {
+      enabled: cfgMcp.enabled === true,
+      servers: Array.isArray(cfgMcp.servers) ? cfgMcp.servers.map((s) => JSON.parse(JSON.stringify(s))) : []
+    };
+    closeMcpEditor();
+    try {
+      mcpStatus = await window.PinglyIpc.listMcpServers();
+    } catch { mcpStatus = []; }
+    renderMcpSection();
+    refreshMcpCapability();
   }
 
   function showServerAction(message) {
@@ -216,6 +236,283 @@
     window.PinglyIpc.listModels(baseUrl).then(populateModelList).catch(() => { /* offline is fine */ });
   }
 
+  // ---------------- MCP servers ----------------
+
+  // Working copy of the mcp config (persisted separately from the main form:
+  // saving MCP settings never touches the server/model fields). Live status
+  // arrives from mcp:list + 'mcp:state' broadcasts and merges by server id.
+  let mcpDraft = { enabled: false, servers: [] };
+  let mcpStatus = [];          // latest listStatus() rows from main
+  let mcpEditingId = null;     // server id being edited, or null (adding)
+
+  function newServerId() {
+    return `srv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function setMcpMsg(message, isError) {
+    if (!els.mcpMsg) return;
+    els.mcpMsg.textContent = message || '';
+    els.mcpMsg.style.color = isError ? '#fb7185' : '';
+  }
+
+  function linesToKv(text) {
+    const out = {};
+    for (const line of String(text || '').split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      const eq = t.indexOf('=');
+      if (eq <= 0) continue;
+      out[t.slice(0, eq).trim()] = t.slice(eq + 1).trim();
+    }
+    return Object.keys(out).length ? out : null;
+  }
+
+  function linesToList(text) {
+    return String(text || '').split('\n').map((s) => s.trim()).filter(Boolean);
+  }
+
+  function renderMcpSection() {
+    const list = $('mcp-server-list');
+    if (!list) return;
+    if (els.setMcpEnabled) els.setMcpEnabled.checked = mcpDraft.enabled === true;
+    list.textContent = '';
+    const servers = Array.isArray(mcpDraft.servers) ? mcpDraft.servers : [];
+    if (servers.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'mcp-empty';
+      empty.textContent = 'No servers configured yet — add one below.';
+      list.appendChild(empty);
+      return;
+    }
+    const statusById = new Map(mcpStatus.map((s) => [s.id, s]));
+    servers.forEach((srv, index) => {
+      const live = statusById.get(srv.id);
+      const status = live ? live.status : 'offline';
+      const row = document.createElement('div');
+      row.className = 'mcp-server-row';
+
+      const dot = document.createElement('span');
+      dot.className = `mcp-dot st-${status === 'ready' ? 'ready' : status === 'connecting' ? 'connecting' : status === 'error' ? 'error' : 'offline'}`;
+      dot.title = live && live.error ? live.error : status;
+
+      const name = document.createElement('span');
+      name.className = 'mcp-name';
+      name.textContent = srv.name || '(unnamed)';
+
+      const meta = document.createElement('span');
+      meta.className = 'mcp-meta';
+      const target = srv.transport === 'http' ? (srv.url || '') : `${srv.command || ''} ${(Array.isArray(srv.args) ? srv.args : []).join(' ')}`.trim();
+      const toolNote = live && live.status === 'ready' ? ` · ${live.toolCount} tool${live.toolCount === 1 ? '' : 's'}` : '';
+      const errNote = live && live.status === 'error' && live.error ? ` · ${live.error}` : '';
+      meta.textContent = `${srv.transport || 'stdio'} · ${target}${toolNote}${errNote}`;
+      meta.title = meta.textContent;
+
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'btn-secondary';
+      toggle.textContent = srv.enabled === false ? 'Off' : 'On';
+      toggle.title = 'Enable/disable this server (applies on Save MCP settings)';
+      toggle.addEventListener('click', () => {
+        srv.enabled = srv.enabled === false;
+        renderMcpSection();
+      });
+
+      const testBtn = document.createElement('button');
+      testBtn.type = 'button';
+      testBtn.className = 'btn-secondary';
+      testBtn.textContent = 'Test';
+      testBtn.title = 'Run the server\'s first tool through the production executor';
+      testBtn.addEventListener('click', async () => {
+        testBtn.disabled = true;
+        testBtn.textContent = '…';
+        setMcpMsg('');
+        try {
+          const liveSrv = (await window.PinglyIpc.listMcpServers()).find((s) => s.id === srv.id);
+          if (!liveSrv || !liveSrv.tools || liveSrv.tools.length === 0) {
+            throw new Error('Server is not connected with any tools — save the settings and wait for it to connect');
+          }
+          const tool = liveSrv.tools[0];
+          const res = await window.PinglyIpc.testMcpTool(srv.id, tool.name, {});
+          setMcpMsg(res.ok ? `✓ ${tool.name}: ${String(res.result || '(empty)').slice(0, 120)}` : `✗ ${tool.name}: ${String(res.error || 'failed')}`, !res.ok);
+        } catch (err) {
+          setMcpMsg(err.message, true);
+        } finally {
+          testBtn.disabled = false;
+          testBtn.textContent = 'Test';
+        }
+      });
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn-secondary';
+      editBtn.textContent = 'Edit';
+      editBtn.addEventListener('click', () => openMcpEditor(srv.id));
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn-secondary btn-icon-danger';
+      delBtn.textContent = 'Delete';
+      delBtn.addEventListener('click', async () => {
+        const api = window.PinglyApp && window.PinglyApp.askConfirm;
+        const ok = typeof api === 'function'
+          ? await api('Delete MCP server?', `"${srv.name}" will be removed on the next save. Connections drop immediately after saving.`)
+          : window.confirm(`Delete MCP server "${srv.name}"?`);
+        if (!ok) return;
+        mcpDraft.servers.splice(index, 1);
+        renderMcpSection();
+      });
+
+      row.append(dot, name, meta, toggle, testBtn, editBtn, delBtn);
+      list.appendChild(row);
+    });
+  }
+
+  function openMcpEditor(serverId) {
+    const srv = (mcpDraft.servers || []).find((s) => s.id === serverId) || null;
+    mcpEditingId = srv ? srv.id : newServerId();
+    $('mcp-ed-name').value = srv ? (srv.name || '') : '';
+    $('mcp-ed-transport').value = srv ? (srv.transport || 'stdio') : 'stdio';
+    $('mcp-ed-command').value = srv ? (srv.command || '') : '';
+    $('mcp-ed-args').value = srv && Array.isArray(srv.args) ? srv.args.join('\n') : '';
+    $('mcp-ed-cwd').value = srv ? (srv.cwd || '') : '';
+    $('mcp-ed-env').value = srv && srv.env ? Object.entries(srv.env).map(([k, v]) => `${k}=${v}`).join('\n') : '';
+    $('mcp-ed-url').value = srv ? (srv.url || '') : '';
+    $('mcp-ed-headers').value = srv && srv.headers ? Object.entries(srv.headers).map(([k, v]) => `${k}=${v}`).join('\n') : '';
+    $('mcp-ed-msg').textContent = '';
+    updateMcpTransportFields();
+    $('mcp-editor').classList.remove('hidden');
+    $('mcp-ed-name').focus();
+  }
+
+  function closeMcpEditor() {
+    mcpEditingId = null;
+    $('mcp-editor').classList.add('hidden');
+  }
+
+  function updateMcpTransportFields() {
+    const isHttp = $('mcp-ed-transport').value === 'http';
+    $('mcp-ed-stdio-fields').classList.toggle('hidden', isHttp);
+    $('mcp-ed-http-fields').classList.toggle('hidden', !isHttp);
+  }
+
+  function saveMcpEditor() {
+    const msg = $('mcp-ed-msg');
+    const name = $('mcp-ed-name').value.trim();
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(name)) {
+      msg.textContent = 'Name must be 1–40 chars: letters, digits, _ or -';
+      msg.style.color = '#fb7185';
+      return;
+    }
+    const transport = $('mcp-ed-transport').value;
+    const srv = { id: mcpEditingId, name, transport, enabled: true };
+    if (transport === 'http') {
+      const url = $('mcp-ed-url').value.trim();
+      try {
+        const u = new URL(url);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('bad protocol');
+      } catch {
+        msg.textContent = 'Enter a valid http(s) URL, e.g. http://127.0.0.1:3000/mcp';
+        msg.style.color = '#fb7185';
+        return;
+      }
+      srv.url = url;
+      const headers = linesToKv($('mcp-ed-headers').value);
+      if (headers) srv.headers = headers;
+    } else {
+      const command = $('mcp-ed-command').value.trim();
+      if (!command) {
+        msg.textContent = 'Command is required for stdio servers';
+        msg.style.color = '#fb7185';
+        return;
+      }
+      srv.command = command;
+      const args = linesToList($('mcp-ed-args').value);
+      if (args.length) srv.args = args;
+      const cwd = $('mcp-ed-cwd').value.trim();
+      if (cwd) srv.cwd = cwd;
+      const env = linesToKv($('mcp-ed-env').value);
+      if (env) srv.env = env;
+    }
+    const existing = (mcpDraft.servers || []).find((s) => s.id === mcpEditingId);
+    if (existing) Object.assign(existing, srv);
+    else mcpDraft.servers.push(srv);
+    closeMcpEditor();
+    renderMcpSection();
+    setMcpMsg('Server updated in the form — press "Save MCP settings" to connect it.');
+  }
+
+  async function saveMcpSettings() {
+    setMcpMsg('Saving…');
+    try {
+      const res = await window.PinglyIpc.saveMcp(mcpDraft);
+      mcpDraft = res.mcp || mcpDraft;
+      mcpStatus = res.status || [];
+      if (savedConfig) savedConfig.mcp = mcpDraft;
+      renderMcpSection();
+      setMcpMsg('MCP settings saved — changed servers are reconnecting in the background.');
+      window.PinglyUi.toast('MCP settings saved');
+    } catch (err) {
+      setMcpMsg(err.message, true);
+    }
+  }
+
+  // One-line engine capability info (mode A vs mode B) for new conversations.
+  function refreshMcpCapability() {
+    const el = $('mcp-capability');
+    if (!el) return;
+    el.textContent = 'Checking whether the current engine supports native tool calling…';
+    window.PinglyIpc.probeMcpTools().then((probe) => {
+      el.textContent = probe && probe.native
+        ? 'Engine supports native tool calling — new conversations will use it (mode A).'
+        : 'Engine does not answer native function calling — new conversations fall back to prompt-based tool calling (mode B).';
+    }).catch(() => {
+      el.textContent = '';
+    });
+  }
+
+  // ---------------- Appearance / theme ----------------
+
+  function renderThemeGrid() {
+    const grid = $('theme-grid');
+    if (!grid || !window.PinglyTheme) return;
+    const active = (savedConfig && savedConfig.theme) || 'aurora';
+    grid.textContent = '';
+    for (const t of window.PinglyTheme.THEMES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'theme-swatch' + (t.id === active ? ' active' : '');
+      btn.title = t.name;
+      const orb = document.createElement('span');
+      orb.className = 'theme-orb';
+      orb.dataset.t = t.id;
+      const meta = document.createElement('span');
+      meta.className = 'theme-meta';
+      const name = document.createElement('span');
+      name.className = 'theme-name';
+      name.textContent = t.name;
+      const tag = document.createElement('span');
+      tag.className = 'theme-tag';
+      tag.textContent = t.tag;
+      meta.append(name, tag);
+      btn.append(orb, meta);
+      btn.addEventListener('click', () => pickTheme(t.id, t.name));
+      grid.appendChild(btn);
+    }
+  }
+
+  // Theme changes apply and persist immediately — they're deliberately kept
+  // out of the main Save flow (no server/generation side effects to guard).
+  async function pickTheme(id, displayName) {
+    const applied = window.PinglyTheme.apply(id);
+    renderThemeGrid();
+    try {
+      savedConfig = await window.PinglyIpc.setConfig({ theme: applied });
+      window.PinglyUi.toast(`Theme: ${displayName || applied}`);
+    } catch (err) {
+      window.PinglyUi.toast(err.message, 'error');
+    }
+  }
+
   function init(handlers) {
     onSaved = handlers && handlers.onSaved;
     els.baseUrl = $('set-base-url');
@@ -234,10 +531,13 @@
     els.thinkingEffort = $('set-thinking-effort');
     els.launcherPath = $('set-launcher-path');
     els.autostart = $('set-autostart');
+    els.autoTitle = $('set-auto-title');
     els.retention = $('set-retention');
     els.serverMsg = $('server-action-msg');
     els.btnConnect = $('btn-connect');
     els.connectMsg = $('connect-msg');
+    els.setMcpEnabled = $('set-mcp-enabled');
+    els.mcpMsg = $('mcp-msg');
 
     if (els.btnConnect) els.btnConnect.addEventListener('click', connectToServer);
     if (els.repetitionPenalty) els.repetitionPenalty.addEventListener('input', updateRepPenaltyLabel);
@@ -246,6 +546,7 @@
     $('btn-save-settings').addEventListener('click', save);
     $('btn-reset-settings').addEventListener('click', () => {
       if (savedConfig) fillForm(savedConfig);
+      loadMcpSection(); // discard unsaved MCP edits too
       window.PinglyUi.toast('Changes discarded');
     });
 
@@ -274,6 +575,24 @@
       } catch (err) {
         showServerAction(err.message);
       }
+    });
+
+    // ---- MCP section ----
+    if (els.setMcpEnabled) {
+      els.setMcpEnabled.addEventListener('change', () => {
+        mcpDraft.enabled = els.setMcpEnabled.checked;
+      });
+    }
+    $('btn-mcp-add').addEventListener('click', () => openMcpEditor(null));
+    $('btn-mcp-ed-save').addEventListener('click', saveMcpEditor);
+    $('btn-mcp-ed-cancel').addEventListener('click', closeMcpEditor);
+    $('mcp-ed-transport').addEventListener('change', updateMcpTransportFields);
+    $('btn-mcp-save').addEventListener('click', saveMcpSettings);
+    // Live server status pushes (connected / disconnected / error) refresh rows.
+    window.PinglyIpc.onMcpState((status) => {
+      if (!Array.isArray(status)) return;
+      mcpStatus = status;
+      renderMcpSection();
     });
   }
 

@@ -3,3 +3,4 @@ data/
 *.log
 dist/
 release/
+package-lock.json.bak

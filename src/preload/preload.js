@@ -12,14 +12,19 @@ const INVOKE_CHANNELS = new Set([
   'chat:send', 'chat:cancel',
   'server:status', 'server:start', 'server:stop', 'server:listModels',
   'models:switch',
-  'app:openExternal'
+  'mcp:list', 'mcp:save', 'mcp:test-tool', 'mcp:probe',
+  'app:openExternal',
+  'clipboard:readText', 'clipboard:writeText', 'files:saveAs'
 ]);
 
 const EVENT_CHANNELS = {
   onDelta: 'chat:delta',
   onMetrics: 'chat:metrics',
   onDone: 'chat:done',
-  onServerState: 'server:state'
+  onToolActivity: 'chat:toolActivity',
+  onServerState: 'server:state',
+  onMcpState: 'mcp:state',
+  onThreadsUpdated: 'threads:updated'
 };
 
 function invoke(channel, payload) {
@@ -50,7 +55,8 @@ contextBridge.exposeInMainWorld('pingly', {
     create: (title) => invoke('threads:create', { title }),
     rename: (id, title) => invoke('threads:rename', { id, title }),
     remove: (id) => invoke('threads:delete', { id }),
-    search: (query) => invoke('threads:search', { query })
+    search: (query) => invoke('threads:search', { query }),
+    onUpdated: (cb) => subscribe('onThreadsUpdated', cb)
   },
   messages: {
     remove: (threadId, messageId) => invoke('messages:delete', { threadId, messageId }),
@@ -74,7 +80,15 @@ contextBridge.exposeInMainWorld('pingly', {
     cancel: (threadId) => invoke('chat:cancel', { threadId }),
     onDelta: (cb) => subscribe('onDelta', cb),
     onMetrics: (cb) => subscribe('onMetrics', cb),
-    onDone: (cb) => subscribe('onDone', cb)
+    onDone: (cb) => subscribe('onDone', cb),
+    onToolActivity: (cb) => subscribe('onToolActivity', cb)
+  },
+  mcp: {
+    list: () => invoke('mcp:list'),
+    save: (mcpConfig) => invoke('mcp:save', { mcp: mcpConfig }),
+    testTool: (serverId, toolName, args) => invoke('mcp:test-tool', { serverId, toolName, args }),
+    probe: () => invoke('mcp:probe'),
+    onState: (cb) => subscribe('onMcpState', cb)
   },
   server: {
     status: () => invoke('server:status'),
@@ -88,5 +102,12 @@ contextBridge.exposeInMainWorld('pingly', {
   },
   app: {
     openExternal: (url) => invoke('app:openExternal', { url })
+  },
+  clipboard: {
+    readText: () => invoke('clipboard:readText'),
+    writeText: (text) => invoke('clipboard:writeText', { text })
+  },
+  files: {
+    saveAs: (name, text) => invoke('files:saveAs', { name, text })
   }
 });

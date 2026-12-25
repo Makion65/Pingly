@@ -91,6 +91,12 @@
         </header>
         <div class="settings-scroll">
           <div class="settings-card glass">
+            <h3>Appearance</h3>
+            <p class="field-hint">Pick a color palette — the frosted-glass look stays the same, only the hues change. Applies instantly.</p>
+            <div id="theme-grid" class="theme-grid"></div>
+          </div>
+
+          <div class="settings-card glass">
             <h3>Server &amp; Model</h3>
             <div class="field">
               <label for="set-base-url">Server base URL</label>
@@ -190,6 +196,11 @@
               <input id="set-autostart" type="checkbox">
               Auto-start the server on launch (only when it is not already running)
             </label>
+            <label class="check-row">
+              <input id="set-auto-title" type="checkbox">
+              Auto-name conversations with AI
+            </label>
+            <div class="field-hint">New conversations start untitled, then get a short model-written title after every 3rd exchange (and every 5 turns after that). Renaming a chat by hand turns auto-naming off for it. Each rename is one tiny extra request.</div>
             <div class="field">
               <label for="set-retention">Attachment retention</label>
               <select id="set-retention">
@@ -205,12 +216,78 @@
             </div>
           </div>
 
+          <div class="settings-card glass">
+            <h3>MCP tools</h3>
+            <p class="field-hint">Connect Model Context Protocol servers (stdio commands or HTTP endpoints) so the model can call their tools during a conversation. Tools are offered to <strong>new</strong> conversations only — existing threads keep the tool set they were created with.</p>
+            <label class="check-row">
+              <input id="set-mcp-enabled" type="checkbox">
+              Enable MCP tool calling
+            </label>
+            <div id="mcp-capability" class="field-hint"></div>
+            <div id="mcp-server-list" class="mcp-server-list"></div>
+            <div id="mcp-editor" class="mcp-editor hidden">
+              <div class="field-row">
+                <div class="field">
+                  <label for="mcp-ed-name">Server name</label>
+                  <input id="mcp-ed-name" type="text" spellcheck="false" placeholder="e.g. filesystem" maxlength="40">
+                  <span class="field-hint">Used for tool routing and shown in chat. Letters, digits, _ - only.</span>
+                </div>
+                <div class="field">
+                  <label for="mcp-ed-transport">Transport</label>
+                  <select id="mcp-ed-transport">
+                    <option value="stdio">stdio (local process)</option>
+                    <option value="http">HTTP (streamable)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field" id="mcp-ed-stdio-fields">
+                <label for="mcp-ed-command">Command</label>
+                <input id="mcp-ed-command" type="text" spellcheck="false" placeholder="e.g. npx">
+                <label for="mcp-ed-args">Arguments (one per line)</label>
+                <textarea id="mcp-ed-args" rows="3" spellcheck="false" placeholder="-y&#10;@modelcontextprotocol/server-filesystem&#10;C:\some\allowed\dir"></textarea>
+                <label for="mcp-ed-cwd">Working directory (optional)</label>
+                <input id="mcp-ed-cwd" type="text" spellcheck="false" placeholder="Defaults to the app's directory">
+                <label for="mcp-ed-env">Environment variables (KEY=VALUE per line, optional)</label>
+                <textarea id="mcp-ed-env" rows="2" spellcheck="false"></textarea>
+              </div>
+              <div class="field hidden" id="mcp-ed-http-fields">
+                <label for="mcp-ed-url">Server URL</label>
+                <input id="mcp-ed-url" type="text" spellcheck="false" placeholder="http://127.0.0.1:3000/mcp">
+                <label for="mcp-ed-headers">Headers (KEY=VALUE per line, optional)</label>
+                <textarea id="mcp-ed-headers" rows="2" spellcheck="false"></textarea>
+              </div>
+              <div class="field server-actions">
+                <button id="btn-mcp-ed-save" type="button" class="btn-secondary">Save server</button>
+                <button id="btn-mcp-ed-cancel" type="button" class="btn-secondary">Cancel</button>
+                <span id="mcp-ed-msg" class="muted"></span>
+              </div>
+            </div>
+            <div class="field server-actions">
+              <button id="btn-mcp-add" type="button" class="btn-secondary">+ Add server</button>
+              <button id="btn-mcp-save" type="button" class="btn-primary">Save MCP settings</button>
+              <span id="mcp-msg" class="muted"></span>
+            </div>
+          </div>
+
           <div class="settings-footer">
             <button id="btn-reset-settings" type="button" class="btn-secondary">Reset changes</button>
             <button id="btn-save-settings" type="button" class="btn-primary">Save settings</button>
           </div>
         </div>
       </section>
+
+      <!-- -------- Split-screen preview pane (code blocks) -------- -->
+      <aside id="preview-pane" class="preview-pane glass hidden" aria-label="Code preview">
+        <header class="preview-head">
+          <span id="preview-title" class="preview-title">Preview</span>
+          <div class="preview-actions">
+            <button id="btn-preview-copy" class="btn-preview-act" type="button" title="Copy this code">Copy</button>
+            <button id="btn-preview-download" class="btn-preview-act" type="button" title="Download as a file">⬇ Download</button>
+            <button id="btn-preview-close" class="btn-preview-act btn-preview-close" type="button" title="Close preview">✕</button>
+          </div>
+        </header>
+        <div id="preview-body" class="preview-body"></div>
+      </aside>
     </main>
   </div>
 
@@ -228,6 +305,8 @@
   <script src="js/error-catcher.js"></script>
   <script src="js/lib/ipc.js"></script>
   <script src="js/lib/safe-markdown.js"></script>
+  <script src="js/context-menu.js"></script>
+  <script src="js/theme.js"></script>
   <script src="js/thread-sidebar.js"></script>
   <script src="js/chat-view.js"></script>
   <script src="js/settings-view.js"></script>

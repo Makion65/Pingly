@@ -4,8 +4,11 @@
 // both come back empty). Logging must never throw into the app.
 const fs = require('fs');
 const path = require('path');
+const { DATA_DIR } = require('./paths');
 
-const LOG_FILE = path.join(__dirname, '..', '..', 'debug.log');
+// Lives in the data dir (project root in dev, next to the exe when packaged)
+// so it never lands inside the read-only app.asar.
+const LOG_FILE = path.join(DATA_DIR, 'debug.log');
 
 function fmt(v) {
   if (v instanceof Error) return v.stack || String(v);
